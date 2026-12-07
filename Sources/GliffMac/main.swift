@@ -251,6 +251,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     var session: Session?
     var keyMonitor: Any?
     var sizedToStream = false
+    /// Whether the window came back at a size and place remembered for this
+    /// host, which then wins over fitting it to the stream.
+    var restoredFrame = false
+    /// That remembered frame, read before anything (such as a tiling window
+    /// manager) moves the new window.
+    var savedFrame: NSRect?
     var headless: Bool { args.serverArgs.contains("--headless") }
     var resizeWork: DispatchWorkItem?
     let clipboard = ClipboardBridge()
@@ -297,7 +303,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         window.center()
-        window.setFrameAutosaveName("gliff-mac \(args.host)")
+        // Remembered per host, and separately for a private screen, whose
+        // window size is the remote's size.
+        let frameName = "gliff-mac \(args.host)" + (headless ? " private" : "")
+        restoredFrame = window.setFrameUsingName(frameName)
+        if restoredFrame { savedFrame = window.frame }
+        window.setFrameAutosaveName(frameName)
+        log("window: \(restoredFrame ? "restored" : "new") at \(describe(window.frame))")
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
         NSApp.activate(ignoringOtherApps: true)
@@ -530,19 +542,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         }
     }
 
-    /// Size a mirror window to show the remote at one stream pixel per screen
-    /// pixel when it fits, keeping the stream's shape.
+    /// Size a mirror window to the stream: the first time, at one stream
+    /// pixel per screen pixel when it fits; after that, the remembered size
+    /// and place, reshaped if the remote's resolution changed.
     func fitWindowToStream(_ c: StreamConfig) {
         guard let screen = window.screen ?? NSScreen.main else { return }
-        let backing = screen.backingScaleFactor
-        var size = NSSize(width: Double(c.viewWidth) / backing, height: Double(c.viewHeight) / backing)
+        let stream = CGSize(width: Double(c.viewWidth), height: Double(c.viewHeight))
         let room = window.contentRect(forFrameRect: screen.visibleFrame).size
-        let fit = min(room.width * 0.95 / size.width, room.height * 0.95 / size.height, 1)
-        size = NSSize(width: (size.width * fit).rounded(), height: (size.height * fit).rounded())
-        if size.width < 480 { size = NSSize(width: Double(c.viewWidth) / 2, height: Double(c.viewHeight) / 2) }
-        window.setContentSize(size)
-        window.contentAspectRatio = NSSize(width: Double(c.viewWidth), height: Double(c.viewHeight))
-        window.center()
+        if restoredFrame, let savedFrame {
+            let saved = window.contentRect(forFrameRect: savedFrame)
+            let size = WindowFit.restoredContentSize(saved: saved.size, stream: stream, room: room)
+            // Keep the top-left corner where it was.
+            var frame = window.frameRect(forContentRect: NSRect(origin: saved.origin, size: size))
+            frame.origin.y = savedFrame.maxY - frame.height
+            window.setFrame(frame, display: true)
+        } else {
+            window.setContentSize(WindowFit.initialContentSize(stream: stream, backingScale: screen.backingScaleFactor, room: room))
+            window.center()
+        }
+        window.contentAspectRatio = stream
+        log("window: \(restoredFrame ? "kept" : "fitted") at \(describe(window.frame))")
+    }
+
+    func describe(_ r: NSRect) -> String {
+        "\(Int(r.width))x\(Int(r.height))pt at \(Int(r.minX)),\(Int(r.minY))"
     }
 
     func windowDidResize(_ notification: Notification) {
