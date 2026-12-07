@@ -52,6 +52,7 @@ struct Args {
     var selfTestInput: String?
     var selfTestSettings: String?
     var selfTestDrop: [String] = []
+    var selfTestGestures = false
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -80,6 +81,7 @@ struct Args {
             case "--self-test-input": a.selfTestInput = value(arg)
             case "--self-test-settings": a.selfTestSettings = value(arg)
             case "--self-test-drop": a.selfTestDrop.append(value(arg))
+            case "--self-test-gestures": a.selfTestGestures = true
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -315,6 +317,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     var streamSummary = ""
     /// Shown when chosen in the View menu (remembered) or for this run
     /// with --stats.
+    lazy var gestures = GestureMapper { [weak self] command in self?.shell.run(command) }
+    var gesturesItem: NSMenuItem?
+    /// Trackpad gestures drive Hyprland unless turned off in the View menu.
+    var gesturesOn: Bool {
+        get { !UserDefaults.standard.bool(forKey: "gesturesOff") }
+        set {
+            UserDefaults.standard.set(!newValue, forKey: "gesturesOff")
+            updateGestures()
+        }
+    }
+
+    func updateGestures() {
+        gesturesItem?.state = gesturesOn ? .on : .off
+        view.gestures = gesturesOn ? gestures : nil
+        if !gesturesOn { gestures.resetZoom() }
+    }
+
+    @objc func toggleGestures(_ sender: Any?) { gesturesOn.toggle() }
+
     var showStats: Bool {
         get { args.stats || UserDefaults.standard.bool(forKey: "showStats") }
         set {
@@ -348,6 +369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             if !view.released { self.sendLocks() }
         }
         view.onDropFiles = { [weak self] urls in self?.upload(urls) }
+        updateGestures()
         view.iso = isISOKeyboard()
         view.headless = headless
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
@@ -385,6 +407,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
                 log("drop self-test: dropping \(self.args.selfTestDrop.count) item(s)")
                 self.view.onDropFiles?(self.args.selfTestDrop.map { URL(fileURLWithPath: $0) })
             }
+        }
+
+        if args.selfTestGestures {
+            view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
         }
 
         if let seconds = args.quitAfter {
@@ -518,6 +544,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
         }
         next()
+    }
+
+    // MARK: Gesture self-test
+
+    /// Feeds the gesture mapper as the trackpad would and reads back what
+    /// Hyprland did: zoom after a pinch, double-tap and reset; the
+    /// workspace after a swipe each way.
+    func runGestureSelfTest() {
+        let host = settings.host
+        func remote(_ what: String) -> String {
+            let r = RemoteCommand.run(host: host, Hyprland.environment
+                + "; hyprctl getoption cursor:zoom_factor | head -1; hyprctl activeworkspace | head -1")
+            let out = r.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " | ")
+            log("gesture self-test: \(what): \(out)")
+            return out
+        }
+        DispatchQueue.global().async {
+            _ = remote("before")
+            DispatchQueue.main.sync {
+                let t = ProcessInfo.processInfo.systemUptime
+                for i in 0..<12 { self.view.gestures?.pinch(0.06, at: t + Double(i) * 0.01, ended: false) }
+                self.view.gestures?.pinch(0, at: t + 0.2, ended: true)
+            }
+            Thread.sleep(forTimeInterval: 1)
+            _ = remote("after pinching out ~2x (mapper zoom \(String(format: "%.3f", self.gestures.zoom)))")
+            DispatchQueue.main.sync { self.view.gestures?.toggleZoom(at: ProcessInfo.processInfo.systemUptime) }
+            Thread.sleep(forTimeInterval: 1)
+            _ = remote("after a double-tap")
+            DispatchQueue.main.sync { self.view.gestures?.swipe(deltaX: 1, deltaY: 0) }
+            Thread.sleep(forTimeInterval: 1)
+            _ = remote("after swiping left")
+            DispatchQueue.main.sync { self.view.gestures?.swipe(deltaX: -1, deltaY: 0) }
+            Thread.sleep(forTimeInterval: 1)
+            _ = remote("after swiping right")
+            DispatchQueue.main.sync { self.view.gestures?.toggleZoom(at: ProcessInfo.processInfo.systemUptime) }
+            Thread.sleep(forTimeInterval: 1)
+            _ = remote("zoomed in again before quitting")
+            DispatchQueue.main.sync { NSApp.terminate(nil) }
+        }
     }
 
     // MARK: Input self-test
@@ -666,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         view.releaseAll()
         old?.stop()
         if new.host != settings.host {
+            gestures.resetZoom()
             shell.close()
             shell = RemoteShell(host: new.host)
         }
@@ -758,6 +824,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let stats = viewMenu.addItem(withTitle: "Show Statistics", action: #selector(toggleStats(_:)), keyEquivalent: "")
         stats.target = self
         statsItem = stats
+        let gestureItem = viewMenu.addItem(withTitle: "Trackpad Gestures", action: #selector(toggleGestures(_:)), keyEquivalent: "")
+        gestureItem.target = self
+        gesturesItem = gestureItem
         viewItem.submenu = viewMenu
         NSApp.mainMenu = menu
     }
@@ -885,6 +954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
         clipboard.detach()
+        gestures.resetZoom()
         shell.close()
         view?.releaseAll()
         session?.stop()

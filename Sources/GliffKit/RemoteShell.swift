@@ -58,10 +58,17 @@ public final class RemoteShell {
         queue.async { [weak self] in self?.write(line) }
     }
 
-    public func close() {
+    /// Ends the shell after the commands already given have run: its input
+    /// closes, so the remote sh exits when done. Waits up to `timeout` for
+    /// that, then stops ssh.
+    public func close(timeout: TimeInterval = 2) {
         queue.sync {
             try? input?.close()
-            process?.terminate()
+            if let p = process {
+                let deadline = Date().addingTimeInterval(timeout)
+                while p.isRunning, Date() < deadline { usleep(20_000) }
+                if p.isRunning { p.terminate() }
+            }
             process = nil
             input = nil
         }

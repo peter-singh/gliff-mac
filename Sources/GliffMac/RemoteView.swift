@@ -49,6 +49,27 @@ final class RemoteView: MTKView, MTKViewDelegate {
         registerForDraggedTypes([.fileURL])
     }
 
+    // MARK: Trackpad gestures
+
+    /// Set while gestures are on; nil leaves the events to AppKit.
+    var gestures: GestureMapper?
+
+    override func magnify(with event: NSEvent) {
+        guard let gestures else { return super.magnify(with: event) }
+        gestures.pinch(Double(event.magnification), at: event.timestamp,
+                       ended: event.phase == .ended || event.phase == .cancelled)
+    }
+
+    override func smartMagnify(with event: NSEvent) {
+        guard let gestures else { return super.smartMagnify(with: event) }
+        gestures.toggleZoom(at: event.timestamp)
+    }
+
+    override func swipe(with event: NSEvent) {
+        guard let gestures else { return super.swipe(with: event) }
+        gestures.swipe(deltaX: Double(event.deltaX), deltaY: Double(event.deltaY))
+    }
+
     // MARK: Dropped files
 
     /// Files and folders dropped on the picture, to upload to the remote.
