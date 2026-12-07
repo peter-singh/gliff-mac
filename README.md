@@ -20,6 +20,10 @@ open build/gliff-mac.app
 swift build -c release && .build/release/gliff-mac omarchy
 ```
 
+The app's version is `AppInfo.version` in `Sources/GliffKit/AppInfo.swift`;
+make-app.sh adds the commit (shown in **gliff-mac → About**) and draws the
+icon with `scripts/make-icon.swift`.
+
 **gliff-mac → Settings…** chooses the host, mirroring a screen or a private
 screen, which screen to mirror, full colour or low bandwidth, and the
 keyboard layout; saving reconnects. Command-line options override Settings
@@ -104,6 +108,8 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
                                                      # (types "abc" then Backspaces: run it on a lock screen)
 .build/debug/gliff-mac --self-test-menu HOST         # Disconnect, Reconnect, Switch Host from the menu
 .build/debug/gliff-mac --self-test-full-screen DIR HOST  # Control-Command-F in and out; snapshot to DIR
+.build/debug/gliff-mac --self-test-about DIR HOST    # opens About, logs its text, snapshot to DIR
+swift scripts/make-icon.swift AppIcon.icns icon.png  # the icon, plus a 1024 px preview
 ```
 
 ## License
