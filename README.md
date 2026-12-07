@@ -43,7 +43,12 @@ sent).
 If the connection drops after it was up, the app reconnects on its own
 (after 1, 2, 4, 8, 15 then 30 seconds), saying "reconnecting…" in the title.
 It stops instead when the host ends the session or the server is
-incompatible. `GLIFF_MAC_DEBUG=1` logs clipboard traffic to stderr.
+incompatible, and shows the countdown over the picture.
+
+**View → Show Statistics** (or `--stats` for one run) overlays the stream's
+size and colour mode, frames per second, bitrate, ping, decode time,
+keyframes and decode errors. `GLIFF_MAC_DEBUG=1` logs clipboard traffic,
+statistics and status changes to stderr.
 
 ## Not yet
 
