@@ -13,13 +13,20 @@ public struct SessionOptions {
     public var sshPath = "/usr/bin/ssh"
     public var serverBin = "gliff-server"
     public var sshArgs: [String] = []
+    /// A shell command the remote runs once gliff-server exits, however the
+    /// session ended (quit, disconnect, or a dropped link: ssh's remote
+    /// shell outlives the client). Its output is discarded.
+    public var afterServer: String?
 
     public init(host: String) { self.host = host }
 
     /// The ssh command line, matching gliff-transport's ssh.rs.
     public var sshArguments: [String] {
-        ["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"] + sshArgs
-            + ["--", host, serverBin, "--stdio"] + serverArgs
+        var remote = [serverBin, "--stdio"] + serverArgs
+        // `sh -c` so that this works whatever the login shell; the
+        // server's own output must stay the only thing on stdout.
+        if let afterServer { remote += [";", "sh", "-c", shellQuote("{ \(afterServer); } >/dev/null 2>&1")] }
+        return ["-T", "-o", "Compression=no", "-o", "IPQoS=lowdelay"] + sshArgs + ["--", host] + remote
     }
 }
 

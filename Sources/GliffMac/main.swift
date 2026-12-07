@@ -21,6 +21,8 @@ options:
   --default-host H   use H when neither HOST nor Settings name a host
   --server-arg ARG   pass ARG to gliff-server (repeatable)
   --no-wake          do not turn the remote's screens on when connecting
+  --lock-on-exit     lock the remote when the session ends (always done
+                     for a private screen)
   --stats            show the statistics overlay (also in the View menu)
 probe options (no window; for tests):
   --frames N         decode N pictures, then stop (default 30)
@@ -94,6 +96,7 @@ struct Args {
             case "--us-keymap": a.overrides.keyboard = .us
             case "--default-host": a.defaultHost = value(arg)
             case "--no-wake": a.noWake = true
+            case "--lock-on-exit": a.overrides.lockOnDisconnect = true
             case "--stats": a.stats = true
             case "--overlay-png": a.overlayPng = value(arg)
             default:
@@ -167,6 +170,7 @@ func options(for settings: ConnectionSettings, args: Args, keymap: String) -> Se
     o.keymap = keymap
     if let bin = args.serverBin { o.serverBin = bin }
     if settings.lowBandwidth { o.chroma = [.single420] }
+    if settings.locksRemoteWhenDone { o.afterServer = Hyprland.lockScreen }
     return o
 }
 
@@ -1049,7 +1053,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.reconnectAttempt = 0
                 self.clipboard.attach(session.clipboard)
                 if self.window.isKeyWindow { self.sendLocks() }
-                log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)")
+                log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)"
+                    + (self.settings.locksRemoteWhenDone ? "; the remote locks when this session ends" : ""))
             }
             self.view.setConfig(config)
             self.overlay.bannerText = nil

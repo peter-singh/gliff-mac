@@ -13,6 +13,14 @@ public enum Hyprland {
     public static let wakeScreens =
         #"hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null 2>&1 || hyprctl dispatch dpms on >/dev/null 2>&1"#
 
+    /// Locks the session as its own lock shortcut does: Omarchy's lock
+    /// command if there is one, else logind's lock signal, which hypridle
+    /// and similar idle daemons act on. Run through the user's systemd
+    /// manager, which has the session's environment that an ssh login
+    /// lacks.
+    public static let lockScreen =
+        "systemd-run --user --quiet --collect omarchy-system-lock || loginctl lock-session"
+
     /// Moves to the neighbouring workspace on the focused monitor (`by` is
     /// +1 or -1), as Hyprland's own workspace swipe does.
     public static func switchWorkspace(by step: Int) -> String {

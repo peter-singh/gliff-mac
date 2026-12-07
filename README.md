@@ -27,6 +27,14 @@ for one run: `--headless` (a private screen sized to the window, at Retina
 resolution), `--output NAME`, `--low-bandwidth`, `--layout gb[:variant]`.
 (Private screens follow the window's size with gliff-server newer than
 0.4.3; 0.4.3 cannot resize them on Hyprland's Lua config.)
+When a private-screen session ends (quit, Disconnect, another host, or a
+dropped link), the remote is locked: a private screen has no lock screen of
+its own, so whoever connected next would find the desktop unlocked. Mirror
+sessions can do the same with **Settings → Lock the remote on disconnect**
+or `--lock-on-exit`. The lock runs on the remote after gliff-server exits,
+so it needs nothing from the Mac at that point. It uses
+`omarchy-system-lock`, or `loginctl lock-session` (which hypridle acts on)
+where that is missing.
 The remote's screens are switched on when connecting, so a screen that
 powered off does not stream black; `--no-wake` skips that.
 Your macOS keyboard layout is detected and its xkb keymap is compiled on the

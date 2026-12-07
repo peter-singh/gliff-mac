@@ -21,8 +21,16 @@ public struct ConnectionSettings: Equatable {
     /// One 4:2:0 stream instead of full 4:4:4 colour.
     public var lowBandwidth = false
     public var keyboard = Keyboard.matchMac
+    /// Lock the remote when a mirror session ends. A private screen always
+    /// does: see `locksRemoteWhenDone`.
+    public var lockOnDisconnect = false
 
     public init() {}
+
+    /// Whether the remote is locked when the session ends. Always for a
+    /// private screen: it shows the desktop with no lock screen of its own,
+    /// so whoever connects next would find it unlocked.
+    public var locksRemoteWhenDone: Bool { privateScreen || lockOnDisconnect }
 
     /// gliff-server arguments for these settings.
     public var serverArgs: [String] {
@@ -42,6 +50,7 @@ public struct ConnectionSettings: Equatable {
         static let output = "output"
         static let lowBandwidth = "lowBandwidth"
         static let keyboard = "keyboard"
+        static let lockOnDisconnect = "lockOnDisconnect"
     }
 
     public static func load(from defaults: UserDefaults) -> ConnectionSettings {
@@ -51,6 +60,7 @@ public struct ConnectionSettings: Equatable {
         s.output = defaults.string(forKey: Key.output).flatMap { $0.isEmpty ? nil : $0 }
         s.lowBandwidth = defaults.bool(forKey: Key.lowBandwidth)
         s.keyboard = Keyboard(stored: defaults.string(forKey: Key.keyboard))
+        s.lockOnDisconnect = defaults.bool(forKey: Key.lockOnDisconnect)
         return s
     }
 
@@ -60,6 +70,7 @@ public struct ConnectionSettings: Equatable {
         defaults.set(output ?? "", forKey: Key.output)
         defaults.set(lowBandwidth, forKey: Key.lowBandwidth)
         defaults.set(keyboard.stored, forKey: Key.keyboard)
+        defaults.set(lockOnDisconnect, forKey: Key.lockOnDisconnect)
     }
 
     /// Whether a host name is usable: not empty, and not something ssh
@@ -104,6 +115,7 @@ public struct SettingsOverrides: Equatable {
     public var output: String?
     public var lowBandwidth: Bool?
     public var keyboard: ConnectionSettings.Keyboard?
+    public var lockOnDisconnect: Bool?
 
     public init() {}
 
@@ -117,6 +129,7 @@ public struct SettingsOverrides: Equatable {
         }
         if let lowBandwidth { s.lowBandwidth = lowBandwidth }
         if let keyboard { s.keyboard = keyboard }
+        if let lockOnDisconnect { s.lockOnDisconnect = lockOnDisconnect }
         return s
     }
 }

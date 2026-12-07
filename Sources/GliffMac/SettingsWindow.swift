@@ -13,6 +13,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let quality = NSPopUpButton()
     let keyboard = NSPopUpButton()
     let layout = NSTextField()
+    let lock = NSButton(checkboxWithTitle: "Lock the remote on disconnect", target: nil, action: nil)
+    /// The checkbox's choice for mirroring; a private screen always locks.
+    private var lockMirror = false
     private let problem = NSTextField(labelWithString: "")
     private let saveButton = NSButton(title: "Save", target: nil, action: nil)
 
@@ -43,11 +46,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             c.action = #selector(choiceChanged(_:))
         }
         for f in [host, output, layout] { f.delegate = self }
+        lock.target = self
+        lock.action = #selector(lockChanged(_:))
         problem.textColor = .systemRed
         problem.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
 
         let note = NSTextField(wrappingLabelWithString:
-            "A private screen is not covered by the remote's lock screen. Saving reconnects the window.")
+            "A private screen always locks the remote when it disconnects, as it is not covered by a lock screen otherwise. Saving reconnects the window.")
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.textColor = .secondaryLabelColor
         note.preferredMaxLayoutWidth = 380
@@ -64,6 +69,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             [label("Colour:"), quality],
             [label("Keyboard:"), keyboard],
             [NSGridCell.emptyContentView, layout],
+            [label("When done:"), lock],
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
@@ -118,6 +124,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .us: keyboard.selectItem(at: KeyboardChoice.us.rawValue); layout.stringValue = ""
         case let .layout(l): keyboard.selectItem(at: KeyboardChoice.other.rawValue); layout.stringValue = l
         }
+        lockMirror = s.lockOnDisconnect
         updateEnabled()
         validate()
     }
@@ -135,6 +142,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .us: s.keyboard = .us
         case .other: s.keyboard = .layout(layout.stringValue.trimmingCharacters(in: .whitespaces))
         }
+        s.lockOnDisconnect = lockMirror
         guard ConnectionSettings.isValidHost(s.host) else { return nil }
         if let o = s.output, o.contains(where: { $0.isWhitespace }) || o.hasPrefix("-") { return nil }
         if case .layout = s.keyboard, s.keyboard.xkb == nil { return nil }
@@ -159,6 +167,13 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private func updateEnabled() {
         output.isEnabled = screen.indexOfSelectedItem == ScreenChoice.mirror.rawValue
         layout.isEnabled = keyboard.indexOfSelectedItem == KeyboardChoice.other.rawValue
+        let mirror = screen.indexOfSelectedItem == ScreenChoice.mirror.rawValue
+        lock.isEnabled = mirror
+        lock.state = !mirror || lockMirror ? .on : .off
+    }
+
+    @objc private func lockChanged(_ sender: Any?) {
+        lockMirror = lock.state == .on
     }
 
     @objc private func choiceChanged(_ sender: Any?) {
