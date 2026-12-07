@@ -22,6 +22,8 @@ swift build -c release && .build/release/gliff-mac omarchy
 
 Options: `--headless` (a private screen sized to the window, at Retina
 resolution), `--output NAME`, `--low-bandwidth`, `--layout gb[:variant]`.
+The remote's screens are switched on when connecting, so a screen that
+powered off does not stream black; `--no-wake` skips that.
 Your macOS keyboard layout is detected and its xkb keymap is compiled on the
 server; `--us-keymap` skips that.
 

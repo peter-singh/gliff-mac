@@ -17,6 +17,7 @@ options:
   --layout L[:V]     xkb layout (and variant) for typing; default: from macOS
   --us-keymap        use the server's default keymap
   --server-arg ARG   pass ARG to gliff-server (repeatable)
+  --no-wake          do not turn the remote's screens on when connecting
 probe options (no window; for tests):
   --frames N         decode N pictures, then stop (default 30)
   --png FILE         save the last picture as PNG
@@ -43,6 +44,7 @@ struct Args {
     var quitAfter: Double?
     var serverBin: String?
     var selfTestInput: String?
+    var noWake = false
 
     static func parse(_ argv: [String]) -> Args {
         var a = Args()
@@ -72,6 +74,7 @@ struct Args {
             case "--server-arg": a.serverArgs.append(value(arg))
             case "--layout": a.layout = value(arg)
             case "--us-keymap": a.usKeymap = true
+            case "--no-wake": a.noWake = true
             default:
                 if arg.hasPrefix("-psn_") { continue } // added by older Finder launches
                 if arg.hasPrefix("-") { fail("unknown option \(arg)\n\n\(usage)") }
@@ -185,6 +188,9 @@ final class Probe: SessionDelegate {
 
     func run(keymap: String) -> Int32 {
         guard let converter = Converter() else { log("no Metal device"); return 1 }
+        if !args.noWake {
+            _ = RemoteCommand.run(host: args.host, Hyprland.environment + "; " + Hyprland.wakeScreens)
+        }
         let session = Session(options: options(for: args, keymap: keymap))
         session.delegate = self
         let started = Date()
@@ -258,6 +264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     /// does not attach it twice.
     weak var attached: Session?
     var titleBase = ""
+    /// For Hyprland actions gliff's protocol has no message for.
+    lazy var shell = RemoteShell(host: args.host)
 
     init(args: Args) { self.args = args }
 
@@ -330,6 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
 
     func connect(keymap: String) {
         keymapText = keymap
+        // A screen that powered off would otherwise stream black.
+        if !args.noWake { shell.run(Hyprland.wakeScreens) }
         let s = Session(options: options(for: args, keymap: keymap))
         s.delegate = self
         session = s
@@ -564,6 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
         clipboard.detach()
+        shell.close()
         view?.releaseAll()
         session?.stop()
     }
