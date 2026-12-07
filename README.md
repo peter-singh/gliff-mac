@@ -60,7 +60,11 @@ than 0.4.3, as above).
 **Disconnect** ends it and leaves the window open, and **Switch Host…**
 connects to another machine with the same settings (and remembers it).
 Once something has streamed, a failed connection leaves the window
-disconnected instead of quitting.
+disconnected instead of quitting. **Connection → Screen** lists the
+remote's screens (asked of Hyprland over ssh after connecting, since
+gliff-server 0.4.3 names only the one it streams): pick one to mirror it,
+**Focused Screen** to follow focus, or **Private Screen**. The choice is
+saved, as in Settings, and reconnects.
 
 Clipboard: text and images copy both ways, as in gliff. Nothing is sent
 until something is pasted; screenshots (TIFF) go over as PNG. File copies
@@ -109,6 +113,7 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --self-test-menu HOST         # Disconnect, Reconnect, Switch Host from the menu
 .build/debug/gliff-mac --self-test-full-screen DIR HOST  # Control-Command-F in and out; snapshot to DIR
 .build/debug/gliff-mac --self-test-about DIR HOST    # opens About, logs its text, snapshot to DIR
+.build/debug/gliff-mac --self-test-screens HOST      # picks another screen, then the focused one
 swift scripts/make-icon.swift AppIcon.icns icon.png  # the icon, plus a 1024 px preview
 ```
 

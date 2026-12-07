@@ -58,6 +58,7 @@ struct Args {
     var selfTestMenu = false
     var selfTestFullScreen: String?
     var selfTestAbout: String?
+    var selfTestScreens = false
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -90,6 +91,7 @@ struct Args {
             case "--self-test-menu": a.selfTestMenu = true
             case "--self-test-full-screen": a.selfTestFullScreen = value(arg)
             case "--self-test-about": a.selfTestAbout = value(arg)
+            case "--self-test-screens": a.selfTestScreens = true
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -209,7 +211,8 @@ final class Probe: SessionDelegate {
     func session(_ session: Session, connected config: StreamConfig, headless: Bool) {
         lock.withLock { self.config = config }
         log("stream \(config.width)x\(config.height) chroma=\(config.chroma) scale=\(config.scaleMilli) "
-            + "view=\(config.viewWidth)x\(config.viewHeight) pipeline=\(config.pipeline ?? "?") headless=\(headless)")
+            + "view=\(config.viewWidth)x\(config.viewHeight) pipeline=\(config.pipeline ?? "?") headless=\(headless) "
+            + "streaming=\(session.streamedOutput) outputs=\(session.outputs.map { "\($0.name) \($0.width)x\($0.height)@\($0.scaleMilli)" })")
     }
 
     func session(_ session: Session, picture: RemotePicture) {
@@ -287,7 +290,7 @@ final class Probe: SessionDelegate {
 
 // MARK: App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, SessionDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate, SessionDelegate {
     var args: Args
     var window: NSWindow!
     var view: RemoteView!
@@ -425,6 +428,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         if args.selfTestGestures {
             view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
+        }
+
+        if args.selfTestScreens {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.runScreensSelfTest() }
+            }
         }
 
         if let dir = args.selfTestAbout {
@@ -598,6 +607,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             log("settings self-test: \(name)")
             step()
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
+        }
+        next()
+    }
+
+    // MARK: Screen menu
+
+    /// The remote's screens, fetched over ssh after each connection; nil
+    /// until then.
+    var screens: [RemoteScreen]?
+    var screenMenu: NSMenu?
+
+    /// Refresh `screens` in the background.
+    func fetchScreens() {
+        let host = settings.host
+        DispatchQueue.global(qos: .utility).async {
+            let found = RemoteScreens.fetch(host: host)
+            DispatchQueue.main.async {
+                guard host == self.settings.host, let found else { return }
+                if found != self.screens { log("remote screens: \(found.map(\.title).joined(separator: "; "))") }
+                self.screens = found
+            }
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === screenMenu else { return }
+        menu.removeAllItems()
+        let items = ScreenMenu.items(screens: screens, settings: settings)
+        for entry in items {
+            if entry.choice == .privateScreen { menu.addItem(.separator()) }
+            let item = menu.addItem(withTitle: entry.title, action: #selector(chooseScreen(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = entry.checked ? .on : .off
+            item.representedObject = entry.title
+        }
+        if screens == nil {
+            let note = menu.insertItem(withTitle: "Listing screens…", action: nil, keyEquivalent: "", at: 1)
+            note.isEnabled = false
+        }
+        // For the next time it opens: screens come and go.
+        fetchScreens()
+    }
+
+    @objc func chooseScreen(_ sender: NSMenuItem) {
+        let items = ScreenMenu.items(screens: screens, settings: settings)
+        guard let entry = items.first(where: { $0.title == sender.representedObject as? String }) else { return }
+        log("screen chosen: \(entry.title)")
+        apply(entry.choice.applied(to: settings))
+    }
+
+    /// Picks each screen from the Screen menu as a user would and logs
+    /// what streams: another screen by name, then the focused one; then
+    /// puts the settings back.
+    func runScreensSelfTest() {
+        let original = settings
+        guard let menu = screenMenu else { return }
+        func open() -> [NSMenuItem] {
+            menuNeedsUpdate(menu)
+            return menu.items.filter { $0.action != nil }
+        }
+        func choose(_ item: NSMenuItem?) {
+            guard let item, let i = menu.items.firstIndex(of: item) else { log("screens self-test: nothing to choose"); return }
+            log("screens self-test: choose \(item.title)")
+            menu.performActionForItem(at: i)
+        }
+        func report(_ what: String) {
+            log("screens self-test: \(what): streaming \(session?.streamedOutput ?? "nothing") "
+                + "(\(session?.config.map { "\($0.width)x\($0.height)" } ?? "-")), ticked: \(open().filter { $0.state == .on }.map(\.title))")
+        }
+        var steps: [(() -> Void, Double)] = [
+            ({ log("screens self-test: menu: \(open().map { ($0.state == .on ? "✓ " : "  ") + $0.title })") }, 0),
+            ({ choose(open().first { $0.state == .off && $0.title.contains("·") && !$0.title.hasPrefix(self.session?.streamedOutput ?? "-") }) }, 6),
+            ({ report("after choosing another screen") }, 0),
+            ({ choose(open().first { $0.title.hasPrefix("Focused Screen") }) }, 6),
+            ({ report("after choosing the focused screen") }, 0),
+            ({ self.apply(original); NSApp.terminate(nil) }, 0),
+        ]
+        steps.reverse()
+        func next() {
+            guard let (step, wait) = steps.popLast() else { return }
+            step()
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(wait, 0.2)) { next() }
         }
         next()
     }
@@ -916,6 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func restart(with new: ConnectionSettings) {
         endSession()
         if new.host != settings.host {
+            screens = nil
             gestures.resetZoom()
             shell.close()
             shell = RemoteShell(host: new.host)
@@ -1072,6 +1164,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                      ("Switch Host…", #selector(switchHost(_:)), "")] {
             connectionMenu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
         }
+        connectionMenu.addItem(.separator())
+        let screenItem = connectionMenu.addItem(withTitle: "Screen", action: nil, keyEquivalent: "")
+        let screenMenu = NSMenu(title: "Screen")
+        screenMenu.delegate = self
+        screenItem.submenu = screenMenu
+        self.screenMenu = screenMenu
         connectionItem.submenu = connectionMenu
         let viewItem = NSMenuItem()
         menu.addItem(viewItem)
@@ -1107,6 +1205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.everConnected = true
                 self.everStreamed = true
                 self.reconnectAttempt = 0
+                self.fetchScreens()
                 self.clipboard.attach(session.clipboard)
                 if self.window.isKeyWindow { self.sendLocks() }
                 log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)"
