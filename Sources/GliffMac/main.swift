@@ -1,0 +1,582 @@
+import AppKit
+import Carbon
+import GliffKit
+import ImageIO
+import UniformTypeIdentifiers
+
+let usage = """
+usage: gliff-mac [options] HOST
+       gliff-mac --probe [--frames N] [--png FILE] [--move X,Y] [options] HOST
+
+Shows the Hyprland session of HOST (an ssh host or alias running gliff-server).
+
+options:
+  --headless         a private screen sized to this window instead of a mirror
+  --output NAME      mirror this output (default: the focused one)
+  --low-bandwidth    one 4:2:0 stream instead of full 4:4:4 colour
+  --layout L[:V]     xkb layout (and variant) for typing; default: from macOS
+  --us-keymap        use the server's default keymap
+  --server-arg ARG   pass ARG to gliff-server (repeatable)
+probe options (no window; for tests):
+  --frames N         decode N pictures, then stop (default 30)
+  --png FILE         save the last picture as PNG
+  --move X,Y         send a pointer motion to X,Y (logical coords) after the frames
+  --type TEXT        then type TEXT (a-z, 0-9, space; \\b is Backspace)
+  --timeout S        give up after S seconds (default 30)
+window test options:
+  --quit-after S     quit S seconds after the first picture is shown
+  --png FILE         with --quit-after: save what the window shows as PNG
+"""
+
+struct Args {
+    var host = ""
+    var probe = false
+    var frames = 30
+    var png: String?
+    var move: (Double, Double)?
+    var timeout = 30.0
+    var serverArgs: [String] = []
+    var layout: String?
+    var usKeymap = false
+    var lowBandwidth = false
+    var type: String?
+    var quitAfter: Double?
+    var serverBin: String?
+    var selfTestInput: String?
+
+    static func parse(_ argv: [String]) -> Args {
+        var a = Args()
+        var it = argv.makeIterator()
+        func value(_ flag: String) -> String {
+            guard let v = it.next() else { fail("\(flag) needs a value") }
+            return v
+        }
+        while let arg = it.next() {
+            switch arg {
+            case "-h", "--help": print(usage); exit(0)
+            case "--probe": a.probe = true
+            case "--frames": a.frames = Int(value(arg)) ?? 30
+            case "--png": a.png = value(arg)
+            case "--timeout": a.timeout = Double(value(arg)) ?? 30
+            case "--move":
+                let parts = value(arg).split(separator: ",").compactMap { Double($0) }
+                guard parts.count == 2 else { fail("--move takes X,Y") }
+                a.move = (parts[0], parts[1])
+            case "--type": a.type = value(arg).replacingOccurrences(of: "\\b", with: "\u{8}")
+            case "--quit-after": a.quitAfter = Double(value(arg))
+            case "--server-bin": a.serverBin = value(arg)
+            case "--self-test-input": a.selfTestInput = value(arg)
+            case "--headless": a.serverArgs.append("--headless")
+            case "--output": a.serverArgs += ["--output", value(arg)]
+            case "--low-bandwidth": a.lowBandwidth = true; a.serverArgs.append("--low-bandwidth")
+            case "--server-arg": a.serverArgs.append(value(arg))
+            case "--layout": a.layout = value(arg)
+            case "--us-keymap": a.usKeymap = true
+            default:
+                if arg.hasPrefix("-psn_") { continue } // added by older Finder launches
+                if arg.hasPrefix("-") { fail("unknown option \(arg)\n\n\(usage)") }
+                a.host = arg
+            }
+        }
+        // The window asks for a host when none is given; a probe cannot.
+        if a.host.isEmpty, a.probe { fail(usage) }
+        return a
+    }
+}
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write("gliff-mac: \(message)\n".data(using: .utf8)!)
+    exit(2)
+}
+
+func log(_ message: String) {
+    FileHandle.standardError.write("gliff-mac: \(message)\n".data(using: .utf8)!)
+}
+
+/// The macOS keyboard layout as xkb names, unless overridden.
+func keymap(for args: Args) -> String {
+    if args.usKeymap { return "" }
+    var layout: (String, String?)?
+    if let l = args.layout {
+        let parts = l.split(separator: ":", maxSplits: 1).map(String.init)
+        layout = (parts[0], parts.count > 1 ? parts[1] : nil)
+    } else if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+        let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+        layout = KeyMap.xkbLayout(forInputSource: id)
+        if layout == nil { log("no xkb layout known for \(id); using the server's default") }
+    }
+    guard let (name, variant) = layout else { return "" }
+    if let text = RemoteKeymap.compile(host: args.host, layout: name, variant: variant) {
+        log("keymap: \(name)\(variant.map { "(\($0))" } ?? "")")
+        return text
+    }
+    if variant != nil, let text = RemoteKeymap.compile(host: args.host, layout: name, variant: nil) {
+        log("keymap: \(name)")
+        return text
+    }
+    log("could not compile keymap \(name) on the server; using its default")
+    return ""
+}
+
+func isISOKeyboard() -> Bool {
+    KBGetLayoutType(Int16(LMGetKbdType())) == kKeyboardISO
+}
+
+func options(for args: Args, keymap: String) -> SessionOptions {
+    var o = SessionOptions(host: args.host)
+    o.serverArgs = args.serverArgs
+    o.keymap = keymap
+    if let bin = args.serverBin { o.serverBin = bin }
+    if args.lowBandwidth { o.chroma = [.single420] }
+    return o
+}
+
+func writePNG(rgba: [UInt8], width: Int, height: Int, to path: String) -> Bool {
+    var bytes = rgba
+    guard let provider = CGDataProvider(data: Data(bytes: &bytes, count: bytes.count) as CFData),
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+          let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil)
+    else { return false }
+    CGImageDestinationAddImage(dest, image, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+// MARK: Probe
+
+final class Probe: SessionDelegate {
+    let args: Args
+    let done = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var last: RemotePicture?
+    var count = 0
+    var firstAt: Date?
+    var config: StreamConfig?
+    var ended: Error??
+    var cursors = 0
+
+    init(args: Args) { self.args = args }
+
+    func session(_ session: Session, connected config: StreamConfig, headless: Bool) {
+        lock.withLock { self.config = config }
+        log("stream \(config.width)x\(config.height) chroma=\(config.chroma) scale=\(config.scaleMilli) "
+            + "view=\(config.viewWidth)x\(config.viewHeight) pipeline=\(config.pipeline ?? "?") headless=\(headless)")
+    }
+
+    func session(_ session: Session, picture: RemotePicture) {
+        let reached = lock.withLock { () -> Bool in
+            last = picture
+            count += 1
+            if firstAt == nil { firstAt = Date() }
+            return count == args.frames
+        }
+        if reached { done.signal() }
+    }
+
+    func session(_ session: Session, cursor: CursorImage) { lock.withLock { cursors += 1 } }
+
+    func session(_ session: Session, ended error: Error?) {
+        lock.withLock { ended = .some(error) }
+        done.signal()
+    }
+
+    func run(keymap: String) -> Int32 {
+        guard let converter = Converter() else { log("no Metal device"); return 1 }
+        let session = Session(options: options(for: args, keymap: keymap))
+        session.delegate = self
+        let started = Date()
+        do { try session.start() } catch { log("\(error)"); return 1 }
+        _ = done.wait(timeout: .now() + args.timeout)
+        let elapsed = Date().timeIntervalSince(started)
+
+        if let err = lock.withLock({ ended }) {
+            log("session ended early: \(err.map { "\($0)" } ?? "closed")")
+            return 1
+        }
+        if let (x, y) = args.move {
+            session.send(.pointerMotion(x: x, y: y))
+            Thread.sleep(forTimeInterval: 1)
+            log("moved pointer to \(x),\(y)")
+        }
+        if let text = args.type {
+            for ch in text {
+                guard let code = KeyMap.evdev(forCharacter: ch) else { log("cannot type \(ch.debugDescription)"); return 1 }
+                session.send(.key(keycode: code, pressed: true))
+                Thread.sleep(forTimeInterval: 0.03)
+                session.send(.key(keycode: code, pressed: false))
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            // Let the frames showing the typing arrive.
+            Thread.sleep(forTimeInterval: 1.5)
+            log("typed \(text.count) keys")
+        }
+        let (picture, frames, first, cursors) = lock.withLock { (last, count, firstAt, self.cursors) }
+        let stats = session.stats
+        session.stop()
+
+        guard let picture, let first else {
+            log("no picture decoded in \(Int(elapsed))s")
+            return 1
+        }
+        let streaming = Date().timeIntervalSince(first)
+        log(String(format: "decoded %d pictures, first after %.2fs, %.1f fps after that, decode %.2f ms avg, %d keyframes, %d errors, %.1f MB, %d cursor shapes",
+                   frames, first.timeIntervalSince(started), Double(frames - 1) / max(streaming, 0.001),
+                   stats.decodeSeconds * 1000 / Double(max(stats.frames, 1)), stats.keyframes, stats.decodeErrors,
+                   Double(stats.bytes) / 1e6, cursors))
+        if let png = args.png {
+            guard let out = converter.convertToRGBA(main: picture.main, aux: picture.aux),
+                  writePNG(rgba: out.rgba, width: out.width, height: out.height, to: png)
+            else { log("could not write \(png)"); return 1 }
+            log("saved \(out.width)x\(out.height) picture (\(picture.aux == nil ? "4:2:0" : "4:4:4")) to \(png)")
+        }
+        return frames >= args.frames ? 0 : 1
+    }
+}
+
+// MARK: App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, SessionDelegate {
+    var args: Args
+    var window: NSWindow!
+    var view: RemoteView!
+    var session: Session?
+    var keyMonitor: Any?
+    var sizedToStream = false
+    var headless: Bool { args.serverArgs.contains("--headless") }
+    var resizeWork: DispatchWorkItem?
+    let clipboard = ClipboardBridge()
+    var keymapText = ""
+    /// Whether any session has streamed: before that, a failure is a setup
+    /// problem worth reporting; after it, a dropped link is retried.
+    var everConnected = false
+    var reconnectAttempt = 0
+    var quitting = false
+    /// The session whose clipboard is attached, so a repeated StreamConfig
+    /// does not attach it twice.
+    weak var attached: Session?
+    var titleBase = ""
+
+    init(args: Args) { self.args = args }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        if args.host.isEmpty {
+            NSApp.activate(ignoringOtherApps: true)
+            guard let host = askForHost() else { NSApp.terminate(nil); return }
+            args.host = host
+        }
+        guard let converter = Converter(), let view = RemoteView(converter: converter) else {
+            alert("This Mac has no usable Metal device.")
+            NSApp.terminate(nil)
+            return
+        }
+        self.view = view
+        view.onReleaseChanged = { [weak self] in
+            guard let self else { return }
+            self.setTitle(self.titleBase)
+            if !view.released { self.sendLocks() }
+        }
+        view.iso = isISOKeyboard()
+        view.headless = headless
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        titleBase = "\(args.host) — connecting…"
+        window.title = titleBase
+        window.contentView = view
+        window.delegate = self
+        window.acceptsMouseMovedEvents = true
+        window.center()
+        window.setFrameAutosaveName("gliff-mac \(args.host)")
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
+        NSApp.activate(ignoringOtherApps: true)
+
+        if let dir = args.selfTestInput {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runInputSelfTest(dir: dir) }
+            }
+        }
+
+        if let seconds = args.quitAfter {
+            view.onFirstPicture = { [weak self] in
+                log("first picture shown in a \(Int(view.bounds.width))x\(Int(view.bounds.height))pt window")
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                    guard let self, let png = self.args.png else { NSApp.terminate(nil); return }
+                    self.view.snapshotRequest = { w, h, rgba in
+                        log(writePNG(rgba: rgba, width: w, height: h, to: png) ? "saved window (\(w)x\(h) px) to \(png)" : "could not write \(png)")
+                        NSApp.terminate(nil)
+                    }
+                    self.view.needsDisplay = true
+                }
+            }
+        }
+
+        // Every key goes to the remote while the window is key, including
+        // Command shortcuts, which AppKit would otherwise swallow (and whose
+        // key-up it never delivers to the view).
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, event.window === self.window, self.view.handleKey(event) else { return event }
+            return nil
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let km = keymap(for: self.args)
+            DispatchQueue.main.async { self.connect(keymap: km) }
+        }
+    }
+
+    func connect(keymap: String) {
+        keymapText = keymap
+        let s = Session(options: options(for: args, keymap: keymap))
+        s.delegate = self
+        session = s
+        view.session = s
+        do { try s.start() } catch {
+            alert("\(error)")
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// Try again after a dropped connection, backing off to 30 seconds.
+    func scheduleReconnect(after error: Error?) {
+        let delay = min(30.0, pow(2.0, Double(reconnectAttempt)))
+        reconnectAttempt += 1
+        log("connection lost (\(error.map { "\($0)" } ?? "closed")); reconnecting in \(Int(delay))s")
+        setTitle("\(args.host) — reconnecting…")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.quitting else { return }
+            self.connect(keymap: self.keymapText)
+        }
+    }
+
+    // MARK: Input self-test
+
+    /// Posts real AppKit key and mouse events into this window, so they take
+    /// the same path as typing does, and saves what the window shows after
+    /// each step into `dir`. Meant for an unattended lock screen: it types
+    /// three letters, releases the keyboard with Shift+Escape, types one more
+    /// (which must not arrive), clicks to recapture, then clears the field.
+    /// It never presses Return.
+    func runInputSelfTest(dir: String) {
+        var steps: [(String, () -> Void)] = []
+        let w = window!
+        func key(_ code: UInt16, _ down: Bool, _ flags: NSEvent.ModifierFlags = [], type: NSEvent.EventType? = nil) {
+            let t = type ?? (down ? .keyDown : .keyUp)
+            let e = NSEvent.keyEvent(with: t, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                     windowNumber: w.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                     isARepeat: false, keyCode: code)!
+            NSApp.postEvent(e, atStart: false)
+        }
+        func tap(_ code: UInt16) { key(code, true); key(code, false) }
+        func click() {
+            let r = view.convert(view.pictureRect, to: nil)
+            let p = NSPoint(x: r.midX, y: r.minY + r.height * 0.75)
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let e = NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+                NSApp.postEvent(e, atStart: false)
+            }
+        }
+        func snap(_ name: String) {
+            view.snapshotRequest = { width, height, rgba in
+                let path = "\(dir)/\(name).png"
+                _ = writePNG(rgba: rgba, width: width, height: height, to: path)
+                log("self-test: saved \(path)")
+            }
+            view.needsDisplay = true
+        }
+        let shiftDown = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.shift.rawValue | 0x2)
+        steps.append(("type a b c", { tap(0x00); tap(0x0B); tap(0x08) }))
+        steps.append(("snapshot", { snap("1-typed-abc") }))
+        steps.append(("Shift+Escape", {
+            key(0x38, true, shiftDown, type: .flagsChanged)
+            key(0x35, true, .shift)
+            key(0x35, false, .shift)
+            key(0x38, false, [], type: .flagsChanged)
+        }))
+        steps.append(("check released", { log("self-test: released=\(self.view.released) title=\"\(w.title)\"") }))
+        steps.append(("type d while released", { tap(0x02) }))
+        steps.append(("snapshot", { snap("2-after-release") }))
+        steps.append(("click to recapture", { click() }))
+        steps.append(("check captured", { log("self-test: released=\(self.view.released) title=\"\(w.title)\"") }))
+        steps.append(("Backspace x5", { for _ in 0..<5 { tap(0x33) } }))
+        steps.append(("snapshot", { snap("3-cleared") }))
+        steps.append(("done", { NSApp.terminate(nil) }))
+        func run(_ i: Int) {
+            guard i < steps.count else { return }
+            log("self-test: \(steps[i].0)")
+            steps[i].1()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { run(i + 1) }
+        }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        run(0)
+    }
+
+    func setTitle(_ base: String) {
+        titleBase = base
+        window.title = base + (view.released ? " · keyboard released (click to capture)" : "")
+    }
+
+    /// The remote's virtual keyboard starts with no locks: hand it the
+    /// Mac's Caps Lock. A Mac keypad always types digits, so Num Lock is on.
+    func sendLocks() {
+        session?.send(.locks(caps: NSEvent.modifierFlags.contains(.capsLock), num: true))
+    }
+
+    /// Ask which machine to show, offering the last one.
+    func askForHost() -> String? {
+        let a = NSAlert()
+        a.messageText = "Connect to a Hyprland machine"
+        a.informativeText = "An ssh host or alias (such as user@host) that has gliff-server installed."
+        a.addButton(withTitle: "Connect")
+        a.addButton(withTitle: "Quit")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = UserDefaults.standard.string(forKey: "lastHost") ?? ""
+        field.placeholderString = "user@host"
+        a.accessoryView = field
+        a.window.initialFirstResponder = field
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let host = field.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !host.hasPrefix("-") else { return nil }
+        UserDefaults.standard.set(host, forKey: "lastHost")
+        return host
+    }
+
+    func buildMenu() {
+        let menu = NSMenu()
+        let appItem = NSMenuItem()
+        menu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        appItem.submenu = appMenu
+        NSApp.mainMenu = menu
+    }
+
+    func alert(_ text: String) {
+        let a = NSAlert()
+        a.messageText = "gliff-mac"
+        a.informativeText = text
+        a.runModal()
+    }
+
+    // SessionDelegate (session thread)
+
+    func session(_ session: Session, connected config: StreamConfig, headless: Bool) {
+        DispatchQueue.main.async {
+            guard session === self.session else { return }
+            if self.attached !== session {
+                self.attached = session
+                self.everConnected = true
+                self.reconnectAttempt = 0
+                self.clipboard.attach(session.clipboard)
+                if self.window.isKeyWindow { self.sendLocks() }
+                log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)")
+            }
+            self.view.setConfig(config)
+            let mode = config.chroma == .dual420 ? "4:4:4" : "4:2:0"
+            self.setTitle("\(self.args.host) — \(config.width)×\(config.height) \(mode)"
+                + (headless ? " · private screen" : ""))
+            if !self.headless, !self.sizedToStream {
+                self.sizedToStream = true
+                self.fitWindowToStream(config)
+            }
+            if self.headless { self.sendResize() }
+        }
+    }
+
+    func session(_ session: Session, picture: RemotePicture) { view.show(picture) }
+
+    func session(_ session: Session, cursor: CursorImage) {
+        DispatchQueue.main.async { self.view.setCursor(cursor) }
+    }
+
+    func session(_ session: Session, cursorVisible: Bool) {
+        // As in gliff's client: the pointer stays local, so its position and
+        // visibility reports need no action.
+    }
+
+    func session(_ session: Session, ended error: Error?) {
+        DispatchQueue.main.async {
+            guard session === self.session, !self.quitting else { return }
+            self.clipboard.detach()
+            self.view.releaseAll()
+            if self.everConnected, shouldReconnect(after: error) {
+                self.scheduleReconnect(after: error)
+                return
+            }
+            if case let SessionError.server(code, _)? = error, code == errorEndedByHost {
+                log("the host ended the session")
+                self.alert("\(self.args.host) ended the session.")
+            } else if let error {
+                log("session ended: \(error)")
+                self.alert(self.everConnected ? "The session ended: \(error)"
+                    : "Could not connect to \(self.args.host): \(error)\n\nCheck that ssh \(self.args.host) works and that gliff-server is installed there.")
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// Size a mirror window to show the remote at one stream pixel per screen
+    /// pixel when it fits, keeping the stream's shape.
+    func fitWindowToStream(_ c: StreamConfig) {
+        guard let screen = window.screen ?? NSScreen.main else { return }
+        let backing = screen.backingScaleFactor
+        var size = NSSize(width: Double(c.viewWidth) / backing, height: Double(c.viewHeight) / backing)
+        let room = window.contentRect(forFrameRect: screen.visibleFrame).size
+        let fit = min(room.width * 0.95 / size.width, room.height * 0.95 / size.height, 1)
+        size = NSSize(width: (size.width * fit).rounded(), height: (size.height * fit).rounded())
+        if size.width < 480 { size = NSSize(width: Double(c.viewWidth) / 2, height: Double(c.viewHeight) / 2) }
+        window.setContentSize(size)
+        window.contentAspectRatio = NSSize(width: Double(c.viewWidth), height: Double(c.viewHeight))
+        window.center()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        window.invalidateCursorRects(for: view)
+        guard headless else { return }
+        resizeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.sendResize() }
+        resizeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    /// A private screen follows the window: its size in points at this
+    /// display's scale, so the remote draws at native resolution.
+    func sendResize() {
+        let b = view.bounds.size
+        guard b.width >= 64, b.height >= 64 else { return }
+        let scale = window.backingScaleFactor
+        session?.send(.resize(width: UInt32(b.width), height: UInt32(b.height), scale: Float(scale)))
+    }
+
+    func windowDidResignKey(_ notification: Notification) { view.releaseAll() }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if attached != nil { sendLocks() }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        quitting = true
+        clipboard.detach()
+        view?.releaseAll()
+        session?.stop()
+    }
+}
+
+// MARK: Entry
+
+let args = Args.parse(Array(CommandLine.arguments.dropFirst()))
+if args.probe {
+    exit(Probe(args: args).run(keymap: keymap(for: args)))
+}
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let appDelegate = AppDelegate(args: args)
+app.delegate = appDelegate
+app.run()

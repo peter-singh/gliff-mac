@@ -1,0 +1,61 @@
+# gliff-mac
+
+A native macOS viewer for [gliff](https://github.com/omacom/gliff): it shows a
+remote Hyprland session in a window and sends it your keyboard and mouse,
+over ssh, with no open ports.
+
+It speaks gliff's wire protocol (version 1, tested against gliff-server 0.4.3)
+and decodes with VideoToolbox. A Metal shader recombines gliff's two H.264
+streams into full 4:4:4 colour.
+
+## Use
+
+The remote machine needs `gliff-server` (`omarchy pkg add gliff`) and a
+running Hyprland session; your ssh key must reach it.
+
+```sh
+./make-app.sh omarchy           # build/gliff-mac.app, defaulting to that host
+open build/gliff-mac.app
+# or straight from the build:
+swift build -c release && .build/release/gliff-mac omarchy
+```
+
+Options: `--headless` (a private screen sized to the window, at Retina
+resolution), `--output NAME`, `--low-bandwidth`, `--layout gb[:variant]`.
+Your macOS keyboard layout is detected and its xkb keymap is compiled on the
+server; `--us-keymap` skips that.
+
+Keys: Command is Super, Option is Alt. Every key goes to the remote while the
+window is focused, Command-Q included; quit from the app menu or close the
+window. **Shift+Esc** releases the keyboard to the Mac (the title says so);
+click the picture to capture it again.
+
+Clipboard: text and images copy both ways, as in gliff. Nothing is sent
+until something is pasted; screenshots (TIFF) go over as PNG. File copies
+are not forwarded yet.
+
+Caps Lock and Num Lock follow the Mac when the window gains focus, with a
+gliff-server newer than 0.4.3 (older servers do not offer it, and nothing is
+sent).
+
+If the connection drops after it was up, the app reconnects on its own
+(after 1, 2, 4, 8, 15 then 30 seconds), saying "reconnecting…" in the title.
+It stops instead when the host ends the session or the server is
+incompatible. `GLIFF_MAC_DEBUG=1` logs clipboard traffic to stderr.
+
+## Not yet
+
+Copying files, a configurable release hotkey, and switching between
+several machines in one window.
+
+## Tests
+
+```sh
+swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
+             # Annex B, the Metal shader vs the CPU reference, VideoToolbox decode
+.build/debug/gliff-mac --probe --frames 5 --png out.png HOST           # live: decode, save a frame
+.build/debug/gliff-mac --probe --frames 1 --move 300,400 --type abc HOST
+.build/debug/gliff-mac --quit-after 2 --png window.png HOST            # the window, captured
+.build/debug/gliff-mac --self-test-input DIR HOST    # posts keys, Shift+Esc, a click; snapshots to DIR
+                                                     # (types "abc" then Backspaces: run it on a lock screen)
+```
