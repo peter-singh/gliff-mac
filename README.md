@@ -33,9 +33,16 @@ Your macOS keyboard layout is detected and its xkb keymap is compiled on the
 server; `--us-keymap` skips that.
 
 Keys: Command is Super, Option is Alt. Every key goes to the remote while the
-window is focused, Command-Q included; quit from the app menu or close the
-window. **Shift+Esc** releases the keyboard to the Mac (the title says so);
-click the picture to capture it again.
+window is focused, Command-Q included. **Shift+Esc** releases the keyboard to
+the Mac (the title says so); click the picture to capture it again. While it
+is released, the app's own shortcuts work: Command-Q quits, Command-, opens
+Settings and Command-R reconnects.
+
+**Connection** menu: **Reconnect** drops the stream and connects afresh,
+**Disconnect** ends it and leaves the window open, and **Switch Host…**
+connects to another machine with the same settings (and remembers it).
+Once something has streamed, a failed connection leaves the window
+disconnected instead of quitting.
 
 Clipboard: text and images copy both ways, as in gliff. Nothing is sent
 until something is pasted; screenshots (TIFF) go over as PNG. File copies
@@ -68,8 +75,8 @@ statistics and status changes to stderr.
 
 ## Not yet
 
-Copying files, a configurable release hotkey, and switching between
-several machines in one window.
+Copying files, a configurable release hotkey, and several machines open at
+once.
 
 ## Tests
 
@@ -81,6 +88,7 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --quit-after 2 --png window.png HOST            # the window, captured
 .build/debug/gliff-mac --self-test-input DIR HOST    # posts keys, Shift+Esc, a click; snapshots to DIR
                                                      # (types "abc" then Backspaces: run it on a lock screen)
+.build/debug/gliff-mac --self-test-menu HOST         # Disconnect, Reconnect, Switch Host from the menu
 ```
 
 ## License

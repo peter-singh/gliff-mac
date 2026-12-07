@@ -53,6 +53,7 @@ struct Args {
     var selfTestSettings: String?
     var selfTestDrop: [String] = []
     var selfTestGestures = false
+    var selfTestMenu = false
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -82,6 +83,7 @@ struct Args {
             case "--self-test-settings": a.selfTestSettings = value(arg)
             case "--self-test-drop": a.selfTestDrop.append(value(arg))
             case "--self-test-gestures": a.selfTestGestures = true
+            case "--self-test-menu": a.selfTestMenu = true
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -277,7 +279,7 @@ final class Probe: SessionDelegate {
 
 // MARK: App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, SessionDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, SessionDelegate {
     var args: Args
     var window: NSWindow!
     var view: RemoteView!
@@ -303,6 +305,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     /// problem worth reporting; after it, a dropped link is retried.
     var everConnected = false
     var reconnectAttempt = 0
+    /// Whether any session in this run has streamed. Until then a failure
+    /// quits; after it, the window stays open, disconnected.
+    var everStreamed = false
     var quitting = false
     /// The session whose clipboard is attached, so a repeated StreamConfig
     /// does not attach it twice.
@@ -413,6 +418,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
         }
 
+        if args.selfTestMenu {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runMenuSelfTest() }
+            }
+        }
+
         if let seconds = args.quitAfter {
             view.onFirstPicture = { [weak self] in
                 log("first picture shown in a \(Int(view.bounds.width))x\(Int(view.bounds.height))pt window")
@@ -486,14 +497,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     }
 
     /// Try again after a dropped connection, backing off to 30 seconds.
+    /// A reconnect, disconnect or settings change since it was scheduled
+    /// (`connectGeneration` moved on) cancels it.
     func scheduleReconnect(after error: Error?) {
         let delay = min(30.0, pow(2.0, Double(reconnectAttempt)))
         reconnectAttempt += 1
+        let generation = connectGeneration
         log("connection lost (\(error.map { "\($0)" } ?? "closed")); reconnecting in \(Int(delay))s")
         setTitle("\(settings.host) — reconnecting…")
-        countDownReconnect(at: Date().addingTimeInterval(delay))
+        countDownReconnect(at: Date().addingTimeInterval(delay), generation: generation)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, !self.quitting else { return }
+            guard let self, !self.quitting, generation == self.connectGeneration else { return }
             self.overlay.bannerText = "Reconnecting to \(self.settings.host)…"
             self.connect(keymap: self.keymapText)
         }
@@ -542,6 +556,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             log("settings self-test: \(name)")
             step()
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
+        }
+        next()
+    }
+
+    // MARK: Menu self-test
+
+    /// Uses the Connection menu as a user would: Disconnect, Reconnect,
+    /// then Switch Host (to the same host), checking the connection after
+    /// each.
+    func runMenuSelfTest() {
+        guard let connection = NSApp.mainMenu?.item(at: 1)?.submenu else {
+            log("menu self-test: no Connection menu")
+            NSApp.terminate(nil)
+            return
+        }
+        func choose(_ title: String) {
+            let i = connection.indexOfItem(withTitle: title)
+            connection.update()
+            let enabled = i >= 0 && connection.item(at: i)!.isEnabled
+            log("menu self-test: choose \(title) (enabled: \(enabled))")
+            if enabled { connection.performActionForItem(at: i) }
+        }
+        func report(_ what: String) {
+            log("menu self-test: \(what): title=\"\(window.title)\" connected=\(attached != nil) "
+                + "banner=\"\(overlay.bannerText ?? "")\"")
+        }
+        // Each step, then how long to wait before the next.
+        var steps: [(() -> Void, Double)] = [
+            ({ choose("Disconnect") }, 2),
+            ({ report("after disconnect") }, 0),
+            ({ choose("Disconnect") }, 0),
+            ({ choose("Reconnect") }, 5),
+            ({ report("after reconnect") }, 0),
+            ({ self.switchHost(to: self.settings.host) }, 5),
+            ({ report("after switching host") }, 0),
+            ({ NSApp.terminate(nil) }, 0),
+        ]
+        steps.reverse()
+        func next() {
+            guard let (step, wait) = steps.popLast() else { return }
+            step()
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(wait, 0.2)) { next() }
         }
         next()
     }
@@ -650,11 +706,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     }
 
     /// "Connection lost", counting down to the next attempt.
-    func countDownReconnect(at deadline: Date) {
+    func countDownReconnect(at deadline: Date, generation: Int) {
         let left = Int(deadline.timeIntervalSinceNow.rounded(.up))
-        guard left > 0, attached == nil, !quitting else { return }
+        guard left > 0, attached == nil, !quitting, generation == connectGeneration else { return }
         overlay.bannerText = "Connection lost — reconnecting in \(left)s"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countDownReconnect(at: deadline) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.countDownReconnect(at: deadline, generation: generation)
+        }
     }
 
     // MARK: Dropped files
@@ -724,12 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
 
     /// Drop the current session and connect afresh with `new`.
     func restart(with new: ConnectionSettings) {
-        let old = session
-        session = nil
-        attached = nil
-        clipboard.detach()
-        view.releaseAll()
-        old?.stop()
+        endSession()
         if new.host != settings.host {
             gestures.resetZoom()
             shell.close()
@@ -737,6 +790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         }
         let frameChanged = new.host != settings.host || new.privateScreen != settings.privateScreen
         settings = new
+        disconnected = false
         everConnected = false
         reconnectAttempt = 0
         sizedToStream = false
@@ -745,6 +799,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         setTitle("\(settings.host) — connecting…")
         overlay.bannerText = "Connecting to \(settings.host)…"
         startConnecting()
+    }
+
+    /// Stop the current session, if any, so that its end is not reported
+    /// or retried, and cancel any reconnect waiting to happen.
+    func endSession() {
+        connectGeneration += 1
+        let old = session
+        session = nil
+        view.session = nil
+        attached = nil
+        clipboard.detach()
+        view.releaseAll()
+        old?.stop()
+    }
+
+    // MARK: Connection menu
+
+    /// After Disconnect, until Reconnect or another host.
+    var disconnected = false
+
+    @objc func reconnect(_ sender: Any?) {
+        log("reconnecting to \(settings.host)")
+        restart(with: settings)
+    }
+
+    @objc func disconnect(_ sender: Any?) {
+        guard !disconnected else { return }
+        log("disconnecting from \(settings.host)")
+        endSession()
+        disconnected = true
+        streamSummary = ""
+        setTitle("\(settings.host) — disconnected")
+        overlay.bannerText = "Disconnected — choose Connection ▸ Reconnect"
+    }
+
+    @objc func switchHost(_ sender: Any?) {
+        guard let host = askForHost(current: settings.host, cancelTitle: "Cancel") else { return }
+        switchHost(to: host)
+    }
+
+    /// Connect to `host` with the other settings unchanged.
+    func switchHost(to host: String) {
+        var new = settings
+        new.host = host
+        log("switching to \(host)")
+        restart(with: new)
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(disconnect(_:)): return !disconnected
+        default: return true
+        }
     }
 
     // MARK: Statistics
@@ -787,15 +894,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         session?.send(.locks(caps: NSEvent.modifierFlags.contains(.capsLock), num: true))
     }
 
-    /// Ask which machine to show, offering the last one.
-    func askForHost() -> String? {
+    /// Ask which machine to show, offering `current` (by default the last
+    /// one). The answer is saved as the host to use from now on.
+    func askForHost(current: String? = nil, cancelTitle: String = "Quit") -> String? {
         let a = NSAlert()
         a.messageText = "Connect to a Hyprland machine"
         a.informativeText = "An ssh host or alias (such as user@host) that has gliff-server installed."
         a.addButton(withTitle: "Connect")
-        a.addButton(withTitle: "Quit")
+        a.addButton(withTitle: cancelTitle)
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.stringValue = ConnectionSettings.load(from: .standard).host
+        field.stringValue = current ?? ConnectionSettings.load(from: .standard).host
         field.placeholderString = "user@host"
         a.accessoryView = field
         a.window.initialFirstResponder = field
@@ -812,12 +920,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let menu = NSMenu()
         let appItem = NSMenuItem()
         menu.addItem(appItem)
+        // While the window has the keyboard, shortcuts go to the remote: these
+        // work once it is released (Shift-Esc), or from the menu bar.
         let appMenu = NSMenu()
-        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About gliff-mac", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settingsItem.target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Hide gliff-mac", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
+        let connectionItem = NSMenuItem()
+        menu.addItem(connectionItem)
+        let connectionMenu = NSMenu(title: "Connection")
+        for (title, action, key) in [("Reconnect", #selector(reconnect(_:)), "r"),
+                                     ("Disconnect", #selector(disconnect(_:)), ""),
+                                     ("Switch Host…", #selector(switchHost(_:)), "")] {
+            connectionMenu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+        }
+        connectionItem.submenu = connectionMenu
         let viewItem = NSMenuItem()
         menu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
@@ -846,6 +969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             if self.attached !== session {
                 self.attached = session
                 self.everConnected = true
+                self.everStreamed = true
                 self.reconnectAttempt = 0
                 self.clipboard.attach(session.clipboard)
                 if self.window.isKeyWindow { self.sendLocks() }
@@ -894,7 +1018,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
                 self.alert(self.everConnected ? "The session ended: \(error)"
                     : "Could not connect to \(self.settings.host): \(error)\n\nCheck that ssh \(self.settings.host) works and that gliff-server is installed there.")
             }
-            NSApp.terminate(nil)
+            if self.everStreamed {
+                self.disconnect(nil)
+            } else {
+                NSApp.terminate(nil)
+            }
         }
     }
 
