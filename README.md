@@ -14,14 +14,19 @@ The remote machine needs `gliff-server` (`omarchy pkg add gliff`) and a
 running Hyprland session; your ssh key must reach it.
 
 ```sh
-./make-app.sh omarchy           # build/gliff-mac.app, defaulting to that host
+./make-app.sh omarchy           # build/gliff-mac.app, with that host as the default
 open build/gliff-mac.app
 # or straight from the build:
 swift build -c release && .build/release/gliff-mac omarchy
 ```
 
-Options: `--headless` (a private screen sized to the window, at Retina
+**gliff-mac → Settings…** chooses the host, mirroring a screen or a private
+screen, which screen to mirror, full colour or low bandwidth, and the
+keyboard layout; saving reconnects. Command-line options override Settings
+for one run: `--headless` (a private screen sized to the window, at Retina
 resolution), `--output NAME`, `--low-bandwidth`, `--layout gb[:variant]`.
+(Private screens follow the window's size with gliff-server newer than
+0.4.3; 0.4.3 cannot resize them on Hyprland's Lua config.)
 The remote's screens are switched on when connecting, so a screen that
 powered off does not stream black; `--no-wake` skips that.
 Your macOS keyboard layout is detected and its xkb keymap is compiled on the
