@@ -18,6 +18,7 @@ options:
   --us-keymap        use the server's default keymap
   --server-arg ARG   pass ARG to gliff-server (repeatable)
   --no-wake          do not turn the remote's screens on when connecting
+  --stats            show the statistics overlay (also in the View menu)
 probe options (no window; for tests):
   --frames N         decode N pictures, then stop (default 30)
   --png FILE         save the last picture as PNG
@@ -27,6 +28,7 @@ probe options (no window; for tests):
 window test options:
   --quit-after S     quit S seconds after the first picture is shown
   --png FILE         with --quit-after: save what the window shows as PNG
+  --overlay-png FILE with --quit-after: save the overlay (statistics) as PNG
 """
 
 struct Args {
@@ -45,6 +47,8 @@ struct Args {
     var serverBin: String?
     var selfTestInput: String?
     var noWake = false
+    var stats = false
+    var overlayPng: String?
 
     static func parse(_ argv: [String]) -> Args {
         var a = Args()
@@ -75,6 +79,8 @@ struct Args {
             case "--layout": a.layout = value(arg)
             case "--us-keymap": a.usKeymap = true
             case "--no-wake": a.noWake = true
+            case "--stats": a.stats = true
+            case "--overlay-png": a.overlayPng = value(arg)
             default:
                 if arg.hasPrefix("-psn_") { continue } // added by older Finder launches
                 if arg.hasPrefix("-") { fail("unknown option \(arg)\n\n\(usage)") }
@@ -228,10 +234,10 @@ final class Probe: SessionDelegate {
             return 1
         }
         let streaming = Date().timeIntervalSince(first)
-        log(String(format: "decoded %d pictures, first after %.2fs, %.1f fps after that, decode %.2f ms avg, %d keyframes, %d errors, %.1f MB, %d cursor shapes",
+        log(String(format: "decoded %d pictures, first after %.2fs, %.1f fps after that, decode %.2f ms avg, %d keyframes, %d errors, %.1f MB, %d cursor shapes, ping %@",
                    frames, first.timeIntervalSince(started), Double(frames - 1) / max(streaming, 0.001),
                    stats.decodeSeconds * 1000 / Double(max(stats.frames, 1)), stats.keyframes, stats.decodeErrors,
-                   Double(stats.bytes) / 1e6, cursors))
+                   Double(stats.bytes) / 1e6, cursors, stats.rttMs.map { String(format: "%.1f ms", $0) } ?? "none"))
         if let png = args.png {
             guard let out = converter.convertToRGBA(main: picture.main, aux: picture.aux),
                   writePNG(rgba: out.rgba, width: out.width, height: out.height, to: png)
@@ -272,6 +278,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     var titleBase = ""
     /// For Hyprland actions gliff's protocol has no message for.
     lazy var shell = RemoteShell(host: args.host)
+    let overlay = StatusOverlay(frame: .zero)
+    var statsMeter = StatsMeter()
+    var statsTimer: Timer?
+    var statsItem: NSMenuItem?
+    var streamSummary = ""
+    /// Shown when chosen in the View menu (remembered) or for this run
+    /// with --stats.
+    var showStats: Bool {
+        get { args.stats || UserDefaults.standard.bool(forKey: "showStats") }
+        set {
+            args.stats = false
+            UserDefaults.standard.set(newValue, forKey: "showStats")
+        }
+    }
 
     init(args: Args) { self.args = args }
 
@@ -300,6 +320,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         titleBase = "\(args.host) — connecting…"
         window.title = titleBase
         window.contentView = view
+        overlay.frame = view.bounds
+        view.addSubview(overlay)
+        overlay.bannerText = "Connecting to \(args.host)…"
+        updateStatsTimer()
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         window.center()
@@ -324,6 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             view.onFirstPicture = { [weak self] in
                 log("first picture shown in a \(Int(view.bounds.width))x\(Int(view.bounds.height))pt window")
                 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                    if let self, let path = self.args.overlayPng {
+                        let ok = (try? self.overlay.pngSnapshot()?.write(to: URL(fileURLWithPath: path))) != nil
+                        log(ok ? "saved overlay to \(path)" : "could not write \(path)")
+                    }
                     guard let self, let png = self.args.png else { NSApp.terminate(nil); return }
                     self.view.snapshotRequest = { w, h, rgba in
                         log(writePNG(rgba: rgba, width: w, height: h, to: png) ? "saved window (\(w)x\(h) px) to \(png)" : "could not write \(png)")
@@ -368,8 +396,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         reconnectAttempt += 1
         log("connection lost (\(error.map { "\($0)" } ?? "closed")); reconnecting in \(Int(delay))s")
         setTitle("\(args.host) — reconnecting…")
+        countDownReconnect(at: Date().addingTimeInterval(delay))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.quitting else { return }
+            self.overlay.bannerText = "Reconnecting to \(self.args.host)…"
             self.connect(keymap: self.keymapText)
         }
     }
@@ -438,6 +468,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         run(0)
     }
 
+    /// "Connection lost", counting down to the next attempt.
+    func countDownReconnect(at deadline: Date) {
+        let left = Int(deadline.timeIntervalSinceNow.rounded(.up))
+        guard left > 0, attached == nil, !quitting else { return }
+        overlay.bannerText = "Connection lost — reconnecting in \(left)s"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countDownReconnect(at: deadline) }
+    }
+
+    // MARK: Statistics
+
+    @objc func toggleStats(_ sender: Any?) {
+        showStats.toggle()
+        updateStatsTimer()
+    }
+
+    func updateStatsTimer() {
+        statsItem?.state = showStats ? .on : .off
+        statsTimer?.invalidate()
+        statsTimer = nil
+        statsMeter.reset()
+        overlay.statsText = nil
+        guard showStats else { return }
+        overlay.statsText = streamSummary.isEmpty ? "waiting for the stream…" : streamSummary
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshStats() }
+    }
+
+    func refreshStats() {
+        guard let session, attached === session else {
+            statsMeter.reset()
+            return
+        }
+        guard let reading = statsMeter.update(session.stats, at: ProcessInfo.processInfo.systemUptime) else { return }
+        let text = ([streamSummary] + reading.lines).joined(separator: "\n")
+        overlay.statsText = text
+        debugLog("stats: \(text.replacingOccurrences(of: "\n", with: " | "))")
+    }
+
     func setTitle(_ base: String) {
         titleBase = base
         window.title = base + (view.released ? " · keyboard released (click to capture)" : "")
@@ -475,6 +542,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         appItem.submenu = appMenu
+        let viewItem = NSMenuItem()
+        menu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View")
+        let stats = viewMenu.addItem(withTitle: "Show Statistics", action: #selector(toggleStats(_:)), keyEquivalent: "")
+        stats.target = self
+        statsItem = stats
+        viewItem.submenu = viewMenu
         NSApp.mainMenu = menu
     }
 
@@ -499,7 +573,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
                 log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)")
             }
             self.view.setConfig(config)
+            self.overlay.bannerText = nil
             let mode = config.chroma == .dual420 ? "4:4:4" : "4:2:0"
+            self.streamSummary = "\(config.width)×\(config.height) \(mode)" + (config.pipeline.map { " · \($0) encoder" } ?? "")
             self.setTitle("\(self.args.host) — \(config.width)×\(config.height) \(mode)"
                 + (headless ? " · private screen" : ""))
             if !self.headless, !self.sizedToStream {
@@ -524,6 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     func session(_ session: Session, ended error: Error?) {
         DispatchQueue.main.async {
             guard session === self.session, !self.quitting else { return }
+            self.attached = nil
             self.clipboard.detach()
             self.view.releaseAll()
             if self.everConnected, shouldReconnect(after: error) {

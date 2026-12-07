@@ -80,6 +80,9 @@ public struct SessionStats {
     public var decodeSeconds = 0.0
     public var decodeErrors = 0
     public var keyframes = 0
+    /// Round-trip time to the server, smoothed; nil until the first pong.
+    public var rttMs: Double?
+    public init() {}
 }
 
 public enum SessionError: Error, CustomStringConvertible {
@@ -146,6 +149,9 @@ public final class Session {
     private var _stats = SessionStats()
     private var _config: StreamConfig?
     private var _serverFeatures: [String] = []
+    private var pingTimer: DispatchSourceTimer?
+    /// How often the round-trip time is measured.
+    public static let pingInterval: TimeInterval = 2
 
     /// The clipboard, bridged to the server's.
     public private(set) lazy var clipboard = ClipboardEngine { [weak self] msg, payload in
@@ -206,6 +212,7 @@ public final class Session {
             return !stopped
         }
         guard first else { return }
+        pingTimer?.cancel()
         writeQueue.sync {
             try? stdinPipe.fileHandleForWriting.write(contentsOf: Data(Framing.encode(body: ClientMsg.bye.encode())))
             try? stdinPipe.fileHandleForWriting.close()
@@ -215,6 +222,20 @@ public final class Session {
                 if process.isRunning { process.terminate() }
             }
         }
+    }
+
+    private func startPinging() {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now(), repeating: Self.pingInterval)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.send(.ping(t: self.now()))
+        }
+        lock.withLock {
+            pingTimer?.cancel()
+            pingTimer = timer
+        }
+        timer.resume()
     }
 
     private func now() -> UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
@@ -232,6 +253,7 @@ public final class Session {
             lock.withLock { stopped = true }
             if process.isRunning { process.terminate() }
         }
+        pingTimer?.cancel()
         clipboard.close()
         delegate?.session(self, ended: error)
     }
@@ -251,6 +273,7 @@ public final class Session {
                 guard version == protocolVersion else { throw SessionError.protocolMismatch(version) }
                 headless = isHeadless
                 lock.withLock { _serverFeatures = features }
+                startPinging()
             case let .ping(t):
                 send(.pong(t: t))
             case let .streamConfig(c):
@@ -313,7 +336,15 @@ public final class Session {
             case let .clipboard(c):
                 debugLog("clipboard <- \(c)")
                 clipboard.handle(c, payload: payload)
-            case .pong, .other:
+            case let .pong(t, _):
+                let sample = Double(now()) - Double(t)
+                if sample >= 0, sample < 60_000 {
+                    lock.withLock {
+                        // Smoothed like TCP's estimate, so one slow reply does not jump.
+                        _stats.rttMs = _stats.rttMs.map { $0 * 0.75 + sample * 0.25 } ?? sample
+                    }
+                }
+            case .other:
                 break
             }
         }
