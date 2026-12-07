@@ -41,6 +41,13 @@ Clipboard: text and images copy both ways, as in gliff. Nothing is sent
 until something is pasted; screenshots (TIFF) go over as PNG. File copies
 are not forwarded yet.
 
+Trackpad: pinch to zoom the remote screen around the pointer (Hyprland's
+cursor zoom), double-tap with two fingers to zoom 2× or back, and swipe
+left or right with three fingers to change workspace. Three-finger swipes
+reach the app only when System Settings → Trackpad → More Gestures →
+"Swipe between pages" includes three fingers. Zoom is undone on quit;
+**View → Trackpad Gestures** turns all of this off.
+
 Drop files or folders from Finder onto the window to copy them into
 `~/Downloads` on the remote (over scp, as the ssh user). Nothing there is
 overwritten: a taken name becomes "name (2).ext".
