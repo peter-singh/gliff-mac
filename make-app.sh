@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build a release gliff-mac.app in ./build. Pass a host to bake it in as the
-# default, e.g. ./make-app.sh omarchy; otherwise the app asks on launch.
+# Build a release gliff-mac.app in ./build. Pass a host to make it the
+# default, e.g. ./make-app.sh omarchy; Settings can still change it. Without
+# one, the app asks on first launch.
 set -eu
 cd "$(dirname "$0")"
 swift build -c release
@@ -13,7 +14,7 @@ cp .build/release/gliff-mac "$app/Contents/MacOS/gliff-mac-bin"
 host=${1:-}
 cat > "$app/Contents/MacOS/gliff-mac" <<EOF
 #!/bin/sh
-exec "\$(dirname "\$0")/gliff-mac-bin" ${host:+"$host"} "\$@"
+exec "\$(dirname "\$0")/gliff-mac-bin" ${host:+--default-host "$host"} "\$@"
 EOF
 chmod +x "$app/Contents/MacOS/gliff-mac"
 

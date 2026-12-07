@@ -9,6 +9,8 @@ usage: gliff-mac [options] HOST
        gliff-mac --probe [--frames N] [--png FILE] [--move X,Y] [options] HOST
 
 Shows the Hyprland session of HOST (an ssh host or alias running gliff-server).
+Without HOST, the host from Settings is used, or asked for. The options
+below override Settings for one run.
 
 options:
   --headless         a private screen sized to this window instead of a mirror
@@ -16,6 +18,7 @@ options:
   --low-bandwidth    one 4:2:0 stream instead of full 4:4:4 colour
   --layout L[:V]     xkb layout (and variant) for typing; default: from macOS
   --us-keymap        use the server's default keymap
+  --default-host H   use H when neither HOST nor Settings name a host
   --server-arg ARG   pass ARG to gliff-server (repeatable)
   --no-wake          do not turn the remote's screens on when connecting
   --stats            show the statistics overlay (also in the View menu)
@@ -38,14 +41,16 @@ struct Args {
     var png: String?
     var move: (Double, Double)?
     var timeout = 30.0
-    var serverArgs: [String] = []
-    var layout: String?
-    var usKeymap = false
-    var lowBandwidth = false
+    /// Settings given on the command line, over the saved ones.
+    var overrides = SettingsOverrides()
+    /// --server-arg values, passed on as they are.
+    var extraServerArgs: [String] = []
+    var defaultHost: String?
     var type: String?
     var quitAfter: Double?
     var serverBin: String?
     var selfTestInput: String?
+    var selfTestSettings: String?
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -72,23 +77,25 @@ struct Args {
             case "--quit-after": a.quitAfter = Double(value(arg))
             case "--server-bin": a.serverBin = value(arg)
             case "--self-test-input": a.selfTestInput = value(arg)
-            case "--headless": a.serverArgs.append("--headless")
-            case "--output": a.serverArgs += ["--output", value(arg)]
-            case "--low-bandwidth": a.lowBandwidth = true; a.serverArgs.append("--low-bandwidth")
-            case "--server-arg": a.serverArgs.append(value(arg))
-            case "--layout": a.layout = value(arg)
-            case "--us-keymap": a.usKeymap = true
+            case "--self-test-settings": a.selfTestSettings = value(arg)
+            case "--headless": a.overrides.privateScreen = true
+            case "--output": a.overrides.output = value(arg)
+            case "--low-bandwidth": a.overrides.lowBandwidth = true
+            case "--server-arg": a.extraServerArgs.append(value(arg))
+            case "--layout": a.overrides.keyboard = .layout(value(arg))
+            case "--us-keymap": a.overrides.keyboard = .us
+            case "--default-host": a.defaultHost = value(arg)
             case "--no-wake": a.noWake = true
             case "--stats": a.stats = true
             case "--overlay-png": a.overlayPng = value(arg)
             default:
                 if arg.hasPrefix("-psn_") { continue } // added by older Finder launches
                 if arg.hasPrefix("-") { fail("unknown option \(arg)\n\n\(usage)") }
-                a.host = arg
+                a.overrides.host = arg
             }
         }
-        // The window asks for a host when none is given; a probe cannot.
-        if a.host.isEmpty, a.probe { fail(usage) }
+        // The window asks for a host when none is known; a probe cannot.
+        if a.probe, (a.overrides.host ?? "").isEmpty { fail(usage) }
         return a
     }
 }
@@ -102,25 +109,39 @@ func log(_ message: String) {
     FileHandle.standardError.write("gliff-mac: \(message)\n".data(using: .utf8)!)
 }
 
-/// The macOS keyboard layout as xkb names, unless overridden.
-func keymap(for args: Args) -> String {
-    if args.usKeymap { return "" }
-    var layout: (String, String?)?
-    if let l = args.layout {
-        let parts = l.split(separator: ":", maxSplits: 1).map(String.init)
-        layout = (parts[0], parts.count > 1 ? parts[1] : nil)
-    } else if let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
-        let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-        layout = KeyMap.xkbLayout(forInputSource: id)
-        if layout == nil { log("no xkb layout known for \(id); using the server's default") }
+/// The xkb layout matching the Mac's current keyboard layout. Text Input
+/// Sources may only be asked on the main thread.
+func macXkbLayout() -> (String, String?)? {
+    dispatchPrecondition(condition: .onQueue(.main))
+    guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+          let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+    let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    guard let layout = KeyMap.xkbLayout(forInputSource: id) else {
+        log("no xkb layout known for \(id); using the server's default")
+        return nil
     }
+    return layout
+}
+
+/// The xkb layout the settings ask for; call on the main thread.
+func xkbLayout(for settings: ConnectionSettings) -> (String, String?)? {
+    switch settings.keyboard {
+    case .us: return nil
+    case .layout: return settings.keyboard.xkb.map { ($0.layout, $0.variant) }
+    case .matchMac: return macXkbLayout()
+    }
+}
+
+/// The XKB keymap for `layout`, compiled on the server (slow: call off the
+/// main thread); "" for the server's default.
+func keymap(for settings: ConnectionSettings, layout: (String, String?)?) -> String {
     guard let (name, variant) = layout else { return "" }
-    if let text = RemoteKeymap.compile(host: args.host, layout: name, variant: variant) {
+    let host = settings.host
+    if let text = RemoteKeymap.compile(host: host, layout: name, variant: variant) {
         log("keymap: \(name)\(variant.map { "(\($0))" } ?? "")")
         return text
     }
-    if variant != nil, let text = RemoteKeymap.compile(host: args.host, layout: name, variant: nil) {
+    if variant != nil, let text = RemoteKeymap.compile(host: host, layout: name, variant: nil) {
         log("keymap: \(name)")
         return text
     }
@@ -132,12 +153,12 @@ func isISOKeyboard() -> Bool {
     KBGetLayoutType(Int16(LMGetKbdType())) == kKeyboardISO
 }
 
-func options(for args: Args, keymap: String) -> SessionOptions {
-    var o = SessionOptions(host: args.host)
-    o.serverArgs = args.serverArgs
+func options(for settings: ConnectionSettings, args: Args, keymap: String) -> SessionOptions {
+    var o = SessionOptions(host: settings.host)
+    o.serverArgs = settings.serverArgs + args.extraServerArgs
     o.keymap = keymap
     if let bin = args.serverBin { o.serverBin = bin }
-    if args.lowBandwidth { o.chroma = [.single420] }
+    if settings.lowBandwidth { o.chroma = [.single420] }
     return o
 }
 
@@ -158,6 +179,8 @@ func writePNG(rgba: [UInt8], width: Int, height: Int, to path: String) -> Bool {
 
 final class Probe: SessionDelegate {
     let args: Args
+    /// A probe ignores saved settings: only its own options count.
+    var settings: ConnectionSettings { args.overrides.applied(to: ConnectionSettings()) }
     let done = DispatchSemaphore(value: 0)
     let lock = NSLock()
     var last: RemotePicture?
@@ -195,9 +218,9 @@ final class Probe: SessionDelegate {
     func run(keymap: String) -> Int32 {
         guard let converter = Converter() else { log("no Metal device"); return 1 }
         if !args.noWake {
-            _ = RemoteCommand.run(host: args.host, Hyprland.environment + "; " + Hyprland.wakeScreens)
+            _ = RemoteCommand.run(host: settings.host, Hyprland.environment + "; " + Hyprland.wakeScreens)
         }
-        let session = Session(options: options(for: args, keymap: keymap))
+        let session = Session(options: options(for: settings, args: args, keymap: keymap))
         session.delegate = self
         let started = Date()
         do { try session.start() } catch { log("\(error)"); return 1 }
@@ -263,7 +286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     /// That remembered frame, read before anything (such as a tiling window
     /// manager) moves the new window.
     var savedFrame: NSRect?
-    var headless: Bool { args.serverArgs.contains("--headless") }
+    /// What this window connects to: saved settings, with command-line
+    /// options over them until settings are saved.
+    var settings = ConnectionSettings()
+    var headless: Bool { settings.privateScreen }
+    var settingsWindow: SettingsWindow?
+    var connectGeneration = 0
     var resizeWork: DispatchWorkItem?
     let clipboard = ClipboardBridge()
     var keymapText = ""
@@ -277,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
     weak var attached: Session?
     var titleBase = ""
     /// For Hyprland actions gliff's protocol has no message for.
-    lazy var shell = RemoteShell(host: args.host)
+    var shell = RemoteShell(host: "")
     let overlay = StatusOverlay(frame: .zero)
     var statsMeter = StatsMeter()
     var statsTimer: Timer?
@@ -297,11 +325,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
-        if args.host.isEmpty {
+        var saved = ConnectionSettings.load(from: .standard)
+        if saved.host.isEmpty, let host = args.defaultHost { saved.host = host }
+        settings = args.overrides.applied(to: saved)
+        if settings.host.isEmpty {
             NSApp.activate(ignoringOtherApps: true)
             guard let host = askForHost() else { NSApp.terminate(nil); return }
-            args.host = host
+            settings.host = host
         }
+        shell = RemoteShell(host: settings.host)
         guard let converter = Converter(), let view = RemoteView(converter: converter) else {
             alert("This Mac has no usable Metal device.")
             NSApp.terminate(nil)
@@ -317,23 +349,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         view.headless = headless
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        titleBase = "\(args.host) — connecting…"
+        titleBase = "\(settings.host) — connecting…"
         window.title = titleBase
         window.contentView = view
         overlay.frame = view.bounds
         view.addSubview(overlay)
-        overlay.bannerText = "Connecting to \(args.host)…"
+        overlay.bannerText = "Connecting to \(settings.host)…"
         updateStatsTimer()
         window.delegate = self
         window.acceptsMouseMovedEvents = true
         window.center()
-        // Remembered per host, and separately for a private screen, whose
-        // window size is the remote's size.
-        let frameName = "gliff-mac \(args.host)" + (headless ? " private" : "")
-        restoredFrame = window.setFrameUsingName(frameName)
-        if restoredFrame { savedFrame = window.frame }
-        window.setFrameAutosaveName(frameName)
-        log("window: \(restoredFrame ? "restored" : "new") at \(describe(window.frame))")
+        restoreFrame()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
         NSApp.activate(ignoringOtherApps: true)
@@ -341,6 +367,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         if let dir = args.selfTestInput {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runInputSelfTest(dir: dir) }
+            }
+        }
+
+        if let dir = args.selfTestSettings {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runSettingsSelfTest(dir: dir) }
             }
         }
 
@@ -370,9 +402,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             return nil
         }
 
+        startConnecting()
+    }
+
+    /// Remembered per host, and separately for a private screen, whose
+    /// window size is the remote's size.
+    func restoreFrame() {
+        let frameName = "gliff-mac \(settings.host)" + (headless ? " private" : "")
+        // Stop saving under the old name first, or loading the new frame
+        // would be saved as the old one.
+        window.setFrameAutosaveName("")
+        restoredFrame = window.setFrameUsingName(frameName)
+        savedFrame = restoredFrame ? window.frame : nil
+        window.setFrameAutosaveName(frameName)
+        log("window: \(restoredFrame ? "restored" : "new") at \(describe(window.frame))")
+    }
+
+    /// Compile the keymap (on the server, so off the main thread), then
+    /// connect. `generation` drops the result if settings changed meanwhile.
+    func startConnecting() {
+        connectGeneration += 1
+        let generation = connectGeneration
+        let settings = self.settings
+        let layout = xkbLayout(for: settings)
         DispatchQueue.global(qos: .userInitiated).async {
-            let km = keymap(for: self.args)
-            DispatchQueue.main.async { self.connect(keymap: km) }
+            let km = keymap(for: settings, layout: layout)
+            DispatchQueue.main.async {
+                guard generation == self.connectGeneration, !self.quitting else { return }
+                self.connect(keymap: km)
+            }
         }
     }
 
@@ -380,7 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         keymapText = keymap
         // A screen that powered off would otherwise stream black.
         if !args.noWake { shell.run(Hyprland.wakeScreens) }
-        let s = Session(options: options(for: args, keymap: keymap))
+        let s = Session(options: options(for: settings, args: args, keymap: keymap))
         s.delegate = self
         session = s
         view.session = s
@@ -395,13 +453,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let delay = min(30.0, pow(2.0, Double(reconnectAttempt)))
         reconnectAttempt += 1
         log("connection lost (\(error.map { "\($0)" } ?? "closed")); reconnecting in \(Int(delay))s")
-        setTitle("\(args.host) — reconnecting…")
+        setTitle("\(settings.host) — reconnecting…")
         countDownReconnect(at: Date().addingTimeInterval(delay))
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.quitting else { return }
-            self.overlay.bannerText = "Reconnecting to \(self.args.host)…"
+            self.overlay.bannerText = "Reconnecting to \(self.settings.host)…"
             self.connect(keymap: self.keymapText)
         }
+    }
+
+    // MARK: Settings self-test
+
+    /// Drives the settings window as a user would: low bandwidth, then a
+    /// private screen, each saved (which reconnects), then the original
+    /// settings back. Logs what each connection streams.
+    func runSettingsSelfTest(dir: String) {
+        let original = settings
+        func report(_ what: String) {
+            let c = session?.config
+            log("settings self-test: \(what): host=\(settings.host) private=\(settings.privateScreen) "
+                + "stream=\(c.map { "\($0.width)x\($0.height) \($0.chroma)" } ?? "none") headless=\(headless)")
+        }
+        var steps: [(String, () -> Void)] = [
+            ("open settings", {
+                self.showSettings(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    let ok = (try? self.settingsWindow?.pngSnapshot()?.write(to: URL(fileURLWithPath: "\(dir)/settings.png"))) != nil
+                    log("settings self-test: \(ok ? "saved" : "could not save") \(dir)/settings.png")
+                }
+            }),
+            ("choose low bandwidth and save", {
+                guard let w = self.settingsWindow else { return }
+                w.quality.selectItem(at: SettingsWindow.QualityChoice.low.rawValue)
+                w.save(nil)
+            }),
+            ("check", { report("after low bandwidth") }),
+            ("choose a private screen and save", {
+                guard let w = self.settingsWindow else { return }
+                self.showSettings(nil)
+                w.screen.selectItem(at: SettingsWindow.ScreenChoice.privateScreen.rawValue)
+                w.save(nil)
+            }),
+            ("check", { report("after private screen") }),
+            ("restore the original settings", { self.apply(original) }),
+            ("check", { report("restored") }),
+            ("done", { NSApp.terminate(nil) }),
+        ]
+        steps.reverse()
+        func next() {
+            guard let (name, step) = steps.popLast() else { return }
+            log("settings self-test: \(name)")
+            step()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
+        }
+        next()
     }
 
     // MARK: Input self-test
@@ -476,6 +581,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countDownReconnect(at: deadline) }
     }
 
+    // MARK: Settings
+
+    @objc func showSettings(_ sender: Any?) {
+        let w = settingsWindow ?? SettingsWindow { [weak self] new in self?.apply(new) }
+        settingsWindow = w
+        w.show(settings)
+    }
+
+    /// Save new settings and, if they change the connection, reconnect with
+    /// them. Command-line options stop applying once settings are saved.
+    func apply(_ new: ConnectionSettings) {
+        new.save(to: .standard)
+        args.overrides = SettingsOverrides()
+        guard new != settings else { return }
+        log("settings changed; reconnecting to \(new.host)")
+        restart(with: new)
+    }
+
+    /// Drop the current session and connect afresh with `new`.
+    func restart(with new: ConnectionSettings) {
+        let old = session
+        session = nil
+        attached = nil
+        clipboard.detach()
+        view.releaseAll()
+        old?.stop()
+        if new.host != settings.host {
+            shell.close()
+            shell = RemoteShell(host: new.host)
+        }
+        let frameChanged = new.host != settings.host || new.privateScreen != settings.privateScreen
+        settings = new
+        everConnected = false
+        reconnectAttempt = 0
+        sizedToStream = false
+        view.headless = headless
+        if frameChanged { restoreFrame() }
+        setTitle("\(settings.host) — connecting…")
+        overlay.bannerText = "Connecting to \(settings.host)…"
+        startConnecting()
+    }
+
     // MARK: Statistics
 
     @objc func toggleStats(_ sender: Any?) {
@@ -524,14 +671,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         a.addButton(withTitle: "Connect")
         a.addButton(withTitle: "Quit")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.stringValue = UserDefaults.standard.string(forKey: "lastHost") ?? ""
+        field.stringValue = ConnectionSettings.load(from: .standard).host
         field.placeholderString = "user@host"
         a.accessoryView = field
         a.window.initialFirstResponder = field
         guard a.runModal() == .alertFirstButtonReturn else { return nil }
         let host = field.stringValue.trimmingCharacters(in: .whitespaces)
-        guard !host.isEmpty, !host.hasPrefix("-") else { return nil }
-        UserDefaults.standard.set(host, forKey: "lastHost")
+        guard ConnectionSettings.isValidHost(host) else { return nil }
+        var saved = ConnectionSettings.load(from: .standard)
+        saved.host = host
+        saved.save(to: .standard)
         return host
     }
 
@@ -540,6 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu()
+        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: "")
+        settingsItem.target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         appItem.submenu = appMenu
         let viewItem = NSMenuItem()
@@ -576,7 +728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             self.overlay.bannerText = nil
             let mode = config.chroma == .dual420 ? "4:4:4" : "4:2:0"
             self.streamSummary = "\(config.width)×\(config.height) \(mode)" + (config.pipeline.map { " · \($0) encoder" } ?? "")
-            self.setTitle("\(self.args.host) — \(config.width)×\(config.height) \(mode)"
+            self.setTitle("\(self.settings.host) — \(config.width)×\(config.height) \(mode)"
                 + (headless ? " · private screen" : ""))
             if !self.headless, !self.sizedToStream {
                 self.sizedToStream = true
@@ -609,11 +761,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             }
             if case let SessionError.server(code, _)? = error, code == errorEndedByHost {
                 log("the host ended the session")
-                self.alert("\(self.args.host) ended the session.")
+                self.alert("\(self.settings.host) ended the session.")
             } else if let error {
                 log("session ended: \(error)")
                 self.alert(self.everConnected ? "The session ended: \(error)"
-                    : "Could not connect to \(self.args.host): \(error)\n\nCheck that ssh \(self.args.host) works and that gliff-server is installed there.")
+                    : "Could not connect to \(self.settings.host): \(error)\n\nCheck that ssh \(self.settings.host) works and that gliff-server is installed there.")
             }
             NSApp.terminate(nil)
         }
@@ -660,6 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         let b = view.bounds.size
         guard b.width >= 64, b.height >= 64 else { return }
         let scale = window.backingScaleFactor
+        debugLog("resize: \(Int(b.width))x\(Int(b.height)) at scale \(scale)")
         session?.send(.resize(width: UInt32(b.width), height: UInt32(b.height), scale: Float(scale)))
     }
 
@@ -684,7 +837,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
 
 let args = Args.parse(Array(CommandLine.arguments.dropFirst()))
 if args.probe {
-    exit(Probe(args: args).run(keymap: keymap(for: args)))
+    let probe = Probe(args: args)
+    exit(probe.run(keymap: keymap(for: probe.settings, layout: xkbLayout(for: probe.settings))))
 }
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
