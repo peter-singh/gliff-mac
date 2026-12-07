@@ -24,8 +24,21 @@ public struct ConnectionSettings: Equatable {
     /// Lock the remote when a mirror session ends. A private screen always
     /// does: see `locksRemoteWhenDone`.
     public var lockOnDisconnect = false
+    /// Send shortcuts macOS keeps for itself (Command-Space, Command-Tab)
+    /// to the remote while it has the keyboard. Needs Accessibility
+    /// permission.
+    public var sendSystemShortcuts = false
 
     public init() {}
+
+    /// Whether going from `old` to these settings needs a new session:
+    /// sending system shortcuts is decided here on the Mac.
+    public func needsReconnect(from old: ConnectionSettings) -> Bool {
+        var a = self, b = old
+        a.sendSystemShortcuts = false
+        b.sendSystemShortcuts = false
+        return a != b
+    }
 
     /// Whether the remote is locked when the session ends. Always for a
     /// private screen: it shows the desktop with no lock screen of its own,
@@ -51,6 +64,7 @@ public struct ConnectionSettings: Equatable {
         static let lowBandwidth = "lowBandwidth"
         static let keyboard = "keyboard"
         static let lockOnDisconnect = "lockOnDisconnect"
+        static let sendSystemShortcuts = "sendSystemShortcuts"
     }
 
     public static func load(from defaults: UserDefaults) -> ConnectionSettings {
@@ -61,6 +75,7 @@ public struct ConnectionSettings: Equatable {
         s.lowBandwidth = defaults.bool(forKey: Key.lowBandwidth)
         s.keyboard = Keyboard(stored: defaults.string(forKey: Key.keyboard))
         s.lockOnDisconnect = defaults.bool(forKey: Key.lockOnDisconnect)
+        s.sendSystemShortcuts = defaults.bool(forKey: Key.sendSystemShortcuts)
         return s
     }
 
@@ -71,6 +86,7 @@ public struct ConnectionSettings: Equatable {
         defaults.set(lowBandwidth, forKey: Key.lowBandwidth)
         defaults.set(keyboard.stored, forKey: Key.keyboard)
         defaults.set(lockOnDisconnect, forKey: Key.lockOnDisconnect)
+        defaults.set(sendSystemShortcuts, forKey: Key.sendSystemShortcuts)
     }
 
     /// Whether a host name is usable: not empty, and not something ssh
@@ -116,6 +132,7 @@ public struct SettingsOverrides: Equatable {
     public var lowBandwidth: Bool?
     public var keyboard: ConnectionSettings.Keyboard?
     public var lockOnDisconnect: Bool?
+    public var sendSystemShortcuts: Bool?
 
     public init() {}
 
@@ -130,6 +147,7 @@ public struct SettingsOverrides: Equatable {
         if let lowBandwidth { s.lowBandwidth = lowBandwidth }
         if let keyboard { s.keyboard = keyboard }
         if let lockOnDisconnect { s.lockOnDisconnect = lockOnDisconnect }
+        if let sendSystemShortcuts { s.sendSystemShortcuts = sendSystemShortcuts }
         return s
     }
 }

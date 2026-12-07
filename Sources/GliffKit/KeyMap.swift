@@ -72,6 +72,13 @@ public enum KeyMap {
             && modifierFlags & (shift | option) == 0
     }
 
+    /// Command-Q quits gliff-mac even while the remote has the keyboard:
+    /// Omarchy closes windows with Super+W, so the remote rarely needs it.
+    public static func isQuitHotkey(keyCode: UInt16, modifierFlags: UInt) -> Bool {
+        let shift: UInt = 1 << 17, control: UInt = 1 << 18, option: UInt = 1 << 19, command: UInt = 1 << 20
+        return keyCode == 0x0C && modifierFlags & command != 0 && modifierFlags & (shift | control | option) == 0
+    }
+
     /// evdev codes for typing plain text in tests: letters, digits, space,
     /// plus "\u{8}" for Backspace and "\u{1b}" for Escape.
     public static func evdev(forCharacter ch: Character) -> UInt32? {

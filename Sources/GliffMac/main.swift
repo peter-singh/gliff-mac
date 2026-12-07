@@ -23,6 +23,8 @@ options:
   --no-wake          do not turn the remote's screens on when connecting
   --lock-on-exit     lock the remote when the session ends (always done
                      for a private screen)
+  --system-shortcuts send Command-Space, Command-Tab and other shortcuts
+                     macOS keeps to the remote (needs Accessibility)
   --stats            show the statistics overlay (also in the View menu)
 probe options (no window; for tests):
   --frames N         decode N pictures, then stop (default 30)
@@ -59,6 +61,7 @@ struct Args {
     var selfTestFullScreen: String?
     var selfTestAbout: String?
     var selfTestScreens = false
+    var selfTestSystemKeys = false
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -92,6 +95,7 @@ struct Args {
             case "--self-test-full-screen": a.selfTestFullScreen = value(arg)
             case "--self-test-about": a.selfTestAbout = value(arg)
             case "--self-test-screens": a.selfTestScreens = true
+            case "--self-test-system-keys": a.selfTestSystemKeys = true
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -101,6 +105,7 @@ struct Args {
             case "--default-host": a.defaultHost = value(arg)
             case "--no-wake": a.noWake = true
             case "--lock-on-exit": a.overrides.lockOnDisconnect = true
+            case "--system-shortcuts": a.overrides.sendSystemShortcuts = true
             case "--stats": a.stats = true
             case "--overlay-png": a.overlayPng = value(arg)
             default:
@@ -365,7 +370,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
         var saved = ConnectionSettings.load(from: .standard)
-        if saved.host.isEmpty, let host = args.defaultHost { saved.host = host }
+        // A host built into the app (make-app.sh HOST) is a default too.
+        let bundleHost = Bundle.main.object(forInfoDictionaryKey: "GliffDefaultHost") as? String
+        if saved.host.isEmpty, let host = args.defaultHost ?? bundleHost.flatMap({ $0.isEmpty ? nil : $0 }) { saved.host = host }
         settings = args.overrides.applied(to: saved)
         if settings.host.isEmpty {
             NSApp.activate(ignoringOtherApps: true)
@@ -430,6 +437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
         }
 
+        if args.selfTestSystemKeys {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runSystemKeysSelfTest() }
+            }
+        }
+
         if args.selfTestScreens {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.runScreensSelfTest() }
@@ -475,33 +488,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // key-up it never delivers to the view).
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self, event.window === self.window else { return event }
-            if self.handleFullScreenKey(event) { return nil }
-            guard self.view.handleKey(event) else { return event }
-            return nil
+            return self.routeKey(event) ? nil : event
         }
+        updateSystemKeyTap()
 
         startConnecting()
     }
 
-    /// Whether the F of a Control-Command-F the Mac kept is still down: its
-    /// key-up is the Mac's too.
-    var fullScreenKeyDown = false
+    /// Where a key goes: a shortcut the Mac keeps, else the remote while it
+    /// has the keyboard. True when the key was used.
+    func routeKey(_ event: NSEvent) -> Bool {
+        handleLocalShortcut(event) || view.handleKey(event)
+    }
 
-    /// Control-Command-F toggles full screen here, even while the remote has
-    /// the keyboard. (The remote does see Control and Command go down and
-    /// up, as it does for any shortcut.)
-    func handleFullScreenKey(_ event: NSEvent) -> Bool {
+    /// The key of a shortcut the Mac kept that is still down: its key-up is
+    /// the Mac's too.
+    var localShortcutKey: UInt16?
+
+    /// Control-Command-F toggles full screen and Command-Q quits, even while
+    /// the remote has the keyboard. (The remote does see Control and Command
+    /// go down and up, as it does for any shortcut.)
+    func handleLocalShortcut(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.rawValue
         switch event.type {
-        case .keyDown where KeyMap.isFullScreenHotkey(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue):
+        case .keyDown where KeyMap.isFullScreenHotkey(keyCode: event.keyCode, modifierFlags: flags):
             if !event.isARepeat { window.toggleFullScreen(nil) }
-            fullScreenKeyDown = true
+            localShortcutKey = event.keyCode
             return true
-        case .keyUp where fullScreenKeyDown && event.keyCode == 0x03:
-            fullScreenKeyDown = false
+        case .keyDown where KeyMap.isQuitHotkey(keyCode: event.keyCode, modifierFlags: flags):
+            localShortcutKey = event.keyCode
+            // Not from inside the event tap's callback.
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+            return true
+        case .keyUp where event.keyCode == localShortcutKey:
+            localShortcutKey = nil
             return true
         default:
             return false
         }
+    }
+
+    // MARK: System shortcuts
+
+    /// Takes keys before macOS does, while the setting is on.
+    var systemKeyTap: SystemKeyTap?
+    var askedForAccessibility = false
+    /// For the self-test: what the tap did with each key.
+    var tapLog: [String]?
+
+    /// Whether the tap takes keys now: only while this window has the
+    /// keyboard and the remote has it, so Shift+Esc gives Command-Tab back.
+    var takesSystemKeys: Bool {
+        NSApp.isActive && window.isKeyWindow && !view.released && view.session != nil
+    }
+
+    /// Start or stop the tap to match the setting. Without permission,
+    /// asks for it once and tries again when the app is next activated.
+    func updateSystemKeyTap() {
+        guard settings.sendSystemShortcuts else {
+            if systemKeyTap != nil { log("system shortcuts stay on the Mac") }
+            systemKeyTap?.stop()
+            systemKeyTap = nil
+            return
+        }
+        guard systemKeyTap == nil else { return }
+        systemKeyTap = SystemKeyTap(isActive: { [weak self] in self?.takesSystemKeys ?? false }) { [weak self] event in
+            guard let self else { return false }
+            let used = self.routeKey(event)
+            self.tapLog?.append("\(event.type == .flagsChanged ? "flags" : event.type == .keyDown ? "down" : "up") \(event.keyCode)\(used ? "" : " passed")")
+            return used
+        }
+        if systemKeyTap != nil {
+            log("system shortcuts (Command-Space, Command-Tab) go to the remote")
+        } else if !askedForAccessibility {
+            askedForAccessibility = true
+            log("system shortcuts need Accessibility permission: System Settings ▸ Privacy & Security ▸ Accessibility")
+            SystemKeyTap.requestPermission()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if window != nil { updateSystemKeyTap() }
     }
 
     /// Remembered per host, and separately for a private screen, whose
@@ -660,6 +727,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Picks each screen from the Screen menu as a user would and logs
     /// what streams: another screen by name, then the focused one; then
     /// puts the settings back.
+    // MARK: System shortcuts self-test
+
+    /// Presses Command-Space and Command-Tab as the keyboard would, through
+    /// the system, and checks the remote got them: this app stays in front
+    /// and Spotlight stays shut. Escape then closes whatever Super+Space
+    /// opened on the remote, and Command-Q should quit.
+    func runSystemKeysSelfTest() {
+        log("system-keys self-test: allowed=\(SystemKeyTap.isAllowed) tap=\(systemKeyTap != nil) active=\(takesSystemKeys)")
+        guard systemKeyTap != nil else { NSApp.terminate(nil); return }
+        tapLog = []
+        func spotlightWindows() -> Int {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+            return list.filter { ($0[kCGWindowOwnerName as String] as? String) == "Spotlight" }.count
+        }
+        let source = CGEventSource(stateID: .hidSystemState)
+        func press(_ key: CGKeyCode, command: Bool = true) {
+            let cmd: CGKeyCode = 0x37
+            var events: [CGEvent] = []
+            if command { events.append(CGEvent(keyboardEventSource: source, virtualKey: cmd, keyDown: true)!) }
+            events.append(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)!)
+            events.append(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)!)
+            if command { events.append(CGEvent(keyboardEventSource: source, virtualKey: cmd, keyDown: false)!) }
+            tapLog?.append("|press \(key)|")
+            for (i, e) in events.enumerated() {
+                e.flags = command && i < events.count - 1 ? .maskCommand : []
+                e.post(tap: .cghidEventTap)
+            }
+        }
+        let spotlightBefore = spotlightWindows()
+        let me = NSRunningApplication.current
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        func report(_ what: String) {
+            let front = NSWorkspace.shared.frontmostApplication
+            log("system-keys self-test: after \(what): front=\(front == me ? "gliff-mac" : front?.localizedName ?? "none") "
+                + "spotlightWindows=\(spotlightWindows()) (before \(spotlightBefore)) tap=[\(tapLog!.joined(separator: ", "))]")
+            tapLog = []
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { press(0x31) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            report("Command-Space")
+            press(0x35, command: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                report("Escape")
+                press(0x30)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    report("Command-Tab")
+                    log("system-keys self-test: press Command-Q")
+                    press(0x0C)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        log("system-keys self-test: Command-Q did not quit")
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
+        }
+    }
+
     func runScreensSelfTest() {
         let original = settings
         guard let menu = screenMenu else { return }
@@ -998,7 +1123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func apply(_ new: ConnectionSettings) {
         new.save(to: .standard)
         args.overrides = SettingsOverrides()
-        guard new != settings else { return }
+        defer { updateSystemKeyTap() }
+        guard new.needsReconnect(from: settings) else { settings = new; return }
         log("settings changed; reconnecting to \(new.host)")
         restart(with: new)
     }
@@ -1316,6 +1442,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if tapLog != nil { log("system-keys self-test: quitting") }
+        systemKeyTap?.stop()
         quitting = true
         clipboard.detach()
         gestures.resetZoom()

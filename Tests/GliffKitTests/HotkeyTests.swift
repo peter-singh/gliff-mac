@@ -11,6 +11,17 @@ final class HotkeyTests: XCTestCase {
         XCTAssertTrue(KeyMap.isFullScreenHotkey(keyCode: 0x03, modifierFlags: control | command | capsLock | function))
     }
 
+    func testCommandQQuits() {
+        XCTAssertTrue(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: command))
+        XCTAssertTrue(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: command | capsLock))
+        // Super+Shift+Q and friends are the remote's.
+        XCTAssertFalse(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: command | shift))
+        XCTAssertFalse(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: command | option))
+        XCTAssertFalse(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: command | control))
+        XCTAssertFalse(KeyMap.isQuitHotkey(keyCode: 0x0C, modifierFlags: 0))
+        XCTAssertFalse(KeyMap.isQuitHotkey(keyCode: 0x0D, modifierFlags: command))
+    }
+
     func testOtherShortcutsGoToTheRemote() {
         XCTAssertFalse(KeyMap.isFullScreenHotkey(keyCode: 0x03, modifierFlags: command))
         XCTAssertFalse(KeyMap.isFullScreenHotkey(keyCode: 0x03, modifierFlags: control))
