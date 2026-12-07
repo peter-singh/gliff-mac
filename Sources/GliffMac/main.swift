@@ -54,6 +54,7 @@ struct Args {
     var selfTestDrop: [String] = []
     var selfTestGestures = false
     var selfTestMenu = false
+    var selfTestFullScreen: String?
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -84,6 +85,7 @@ struct Args {
             case "--self-test-drop": a.selfTestDrop.append(value(arg))
             case "--self-test-gestures": a.selfTestGestures = true
             case "--self-test-menu": a.selfTestMenu = true
+            case "--self-test-full-screen": a.selfTestFullScreen = value(arg)
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -381,6 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         titleBase = "\(settings.host) — connecting…"
         window.title = titleBase
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.contentView = view
         overlay.frame = view.bounds
         view.addSubview(overlay)
@@ -418,6 +421,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
         }
 
+        if let dir = args.selfTestFullScreen {
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runFullScreenSelfTest(dir: dir) }
+            }
+        }
+
         if args.selfTestMenu {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runMenuSelfTest() }
@@ -446,11 +455,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // Command shortcuts, which AppKit would otherwise swallow (and whose
         // key-up it never delivers to the view).
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            guard let self, event.window === self.window, self.view.handleKey(event) else { return event }
+            guard let self, event.window === self.window else { return event }
+            if self.handleFullScreenKey(event) { return nil }
+            guard self.view.handleKey(event) else { return event }
             return nil
         }
 
         startConnecting()
+    }
+
+    /// Whether the F of a Control-Command-F the Mac kept is still down: its
+    /// key-up is the Mac's too.
+    var fullScreenKeyDown = false
+
+    /// Control-Command-F toggles full screen here, even while the remote has
+    /// the keyboard. (The remote does see Control and Command go down and
+    /// up, as it does for any shortcut.)
+    func handleFullScreenKey(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .keyDown where KeyMap.isFullScreenHotkey(keyCode: event.keyCode, modifierFlags: event.modifierFlags.rawValue):
+            if !event.isARepeat { window.toggleFullScreen(nil) }
+            fullScreenKeyDown = true
+            return true
+        case .keyUp where fullScreenKeyDown && event.keyCode == 0x03:
+            fullScreenKeyDown = false
+            return true
+        default:
+            return false
+        }
     }
 
     /// Remembered per host, and separately for a private screen, whose
@@ -558,6 +590,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
         }
         next()
+    }
+
+    // MARK: Full-screen self-test
+
+    /// Presses Control-Command-F as the keyboard would (while the remote has
+    /// it), checks the window went full screen and saves what it shows,
+    /// then presses it again to come back.
+    func runFullScreenSelfTest(dir: String) {
+        let w = window!
+        func press() {
+            for down in [true, false] {
+                let e = NSEvent.keyEvent(with: down ? .keyDown : .keyUp, location: .zero, modifierFlags: [.control, .command],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil,
+                                         characters: "\u{6}", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 0x03)!
+                NSApp.postEvent(e, atStart: false)
+            }
+        }
+        func report(_ what: String) {
+            let c = session?.config
+            log("full-screen self-test: \(what): fullScreen=\(w.styleMask.contains(.fullScreen)) "
+                + "view=\(Int(view.bounds.width))x\(Int(view.bounds.height))pt screen=\(Int(w.screen?.frame.width ?? 0))x\(Int(w.screen?.frame.height ?? 0))pt "
+                + "stream=\(c.map { "\($0.width)x\($0.height)" } ?? "none") captured=\(!view.released)")
+        }
+        report("before")
+        log("full-screen self-test: press Control-Command-F")
+        press()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            report("after the first press")
+            let png = "\(dir)/full-screen.png"
+            self.view.snapshotRequest = { width, height, rgba in
+                log(writePNG(rgba: rgba, width: width, height: height, to: png) ? "full-screen self-test: saved \(png) (\(width)x\(height) px)" : "could not write \(png)")
+                log("full-screen self-test: press Control-Command-F again")
+                press()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    report("after the second press")
+                    NSApp.terminate(nil)
+                }
+            }
+            self.view.needsDisplay = true
+        }
     }
 
     // MARK: Menu self-test
@@ -944,6 +1016,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let viewItem = NSMenuItem()
         menu.addItem(viewItem)
         let viewMenu = NSMenu(title: "View")
+        // NSWindow retitles this "Exit Full Screen" while in full screen.
+        let fullScreen = viewMenu.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
+        viewMenu.addItem(.separator())
         let stats = viewMenu.addItem(withTitle: "Show Statistics", action: #selector(toggleStats(_:)), keyEquivalent: "")
         stats.target = self
         statsItem = stats
