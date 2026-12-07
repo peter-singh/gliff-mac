@@ -51,6 +51,7 @@ struct Args {
     var serverBin: String?
     var selfTestInput: String?
     var selfTestSettings: String?
+    var selfTestDrop: [String] = []
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -78,6 +79,7 @@ struct Args {
             case "--server-bin": a.serverBin = value(arg)
             case "--self-test-input": a.selfTestInput = value(arg)
             case "--self-test-settings": a.selfTestSettings = value(arg)
+            case "--self-test-drop": a.selfTestDrop.append(value(arg))
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -345,6 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
             self.setTitle(self.titleBase)
             if !view.released { self.sendLocks() }
         }
+        view.onDropFiles = { [weak self] urls in self?.upload(urls) }
         view.iso = isISOKeyboard()
         view.headless = headless
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
@@ -373,6 +376,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         if let dir = args.selfTestSettings {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runSettingsSelfTest(dir: dir) }
+            }
+        }
+
+        if !args.selfTestDrop.isEmpty {
+            view.onFirstPicture = { [weak self] in
+                guard let self else { return }
+                log("drop self-test: dropping \(self.args.selfTestDrop.count) item(s)")
+                self.view.onDropFiles?(self.args.selfTestDrop.map { URL(fileURLWithPath: $0) })
             }
         }
 
@@ -579,6 +590,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Sess
         guard left > 0, attached == nil, !quitting else { return }
         overlay.bannerText = "Connection lost — reconnecting in \(left)s"
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.countDownReconnect(at: deadline) }
+    }
+
+    // MARK: Dropped files
+
+    var uploading = false
+
+    /// Copy dropped files into the remote's Downloads, saying how it goes
+    /// in the banner. One batch at a time.
+    func upload(_ urls: [URL]) {
+        guard !uploading else {
+            flash("Still uploading — drop again when it finishes")
+            return
+        }
+        uploading = true
+        let host = settings.host
+        let what = urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "\(urls.count) items"
+        overlay.bannerText = "Uploading \(what) to ~/Downloads…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Upload.run(urls, host: host) { i, name in
+                guard urls.count > 1 else { return }
+                DispatchQueue.main.async { self.overlay.bannerText = "Uploading \(i + 1) of \(urls.count): \(name)…" }
+            }
+            DispatchQueue.main.async {
+                self.uploading = false
+                let ok = urls.count - result.failed.count
+                for (url, name) in zip(urls, result.remoteNames) where !result.failed.contains(url.lastPathComponent) {
+                    log("uploaded \(url.path) to \(host):Downloads/\(name)")
+                }
+                if result.failed.isEmpty {
+                    self.flash(urls.count == 1 ? "Uploaded to ~/Downloads/\(result.remoteNames[0])" : "Uploaded \(ok) items to ~/Downloads")
+                } else {
+                    log("upload failed for: \(result.failed.joined(separator: ", "))")
+                    self.flash("Could not upload \(result.failed.joined(separator: ", "))", seconds: 6)
+                }
+                if !self.args.selfTestDrop.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) }
+                }
+            }
+        }
+    }
+
+    /// A banner that goes away by itself, unless something else replaced it.
+    func flash(_ text: String, seconds: Double = 3) {
+        overlay.bannerText = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            if self?.overlay.bannerText == text { self?.overlay.bannerText = nil }
+        }
     }
 
     // MARK: Settings

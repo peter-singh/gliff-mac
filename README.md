@@ -41,6 +41,10 @@ Clipboard: text and images copy both ways, as in gliff. Nothing is sent
 until something is pasted; screenshots (TIFF) go over as PNG. File copies
 are not forwarded yet.
 
+Drop files or folders from Finder onto the window to copy them into
+`~/Downloads` on the remote (over scp, as the ssh user). Nothing there is
+overwritten: a taken name becomes "name (2).ext".
+
 Caps Lock and Num Lock follow the Mac when the window gains focus, with a
 gliff-server newer than 0.4.3 (older servers do not offer it, and nothing is
 sent).

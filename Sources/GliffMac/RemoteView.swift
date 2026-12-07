@@ -46,6 +46,27 @@ final class RemoteView: MTKView, MTKViewDelegate {
         isPaused = true
         enableSetNeedsDisplay = true
         delegate = self
+        registerForDraggedTypes([.fileURL])
+    }
+
+    // MARK: Dropped files
+
+    /// Files and folders dropped on the picture, to upload to the remote.
+    var onDropFiles: (([URL]) -> Void)?
+
+    private func fileURLs(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        onDropFiles != nil && !fileURLs(sender).isEmpty ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(sender)
+        guard let onDropFiles, !urls.isEmpty else { return false }
+        onDropFiles(urls)
+        return true
     }
 
     @available(*, unavailable)
