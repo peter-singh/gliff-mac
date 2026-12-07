@@ -156,6 +156,8 @@ public final class Session {
     private var _stats = SessionStats()
     private var _config: StreamConfig?
     private var _serverFeatures: [String] = []
+    private var _outputs: [OutputInfo] = []
+    private var _streamedOutput = ""
     private var pingTimer: DispatchSourceTimer?
     /// How often the round-trip time is measured.
     public static let pingInterval: TimeInterval = 2
@@ -164,6 +166,11 @@ public final class Session {
     public private(set) lazy var clipboard = ClipboardEngine { [weak self] msg, payload in
         self?.send(msg, payload: payload)
     }
+
+    /// The remote's screens, as the server listed them on connecting.
+    public var outputs: [OutputInfo] { lock.withLock { _outputs } }
+    /// The screen being streamed (for a private screen, its own name).
+    public var streamedOutput: String { lock.withLock { _streamedOutput } }
 
     /// Whether the server takes `ClientMsg.locks`.
     public var supportsLocks: Bool { lock.withLock { _serverFeatures.contains(lockStateFeature) } }
@@ -276,10 +283,14 @@ public final class Session {
         while true {
             let (body, payload) = try reader.next()
             switch try ServerMsg.decode(body) {
-            case let .helloAck(version, isHeadless, _, _, features):
+            case let .helloAck(version, isHeadless, output, outputs, features):
                 guard version == protocolVersion else { throw SessionError.protocolMismatch(version) }
                 headless = isHeadless
-                lock.withLock { _serverFeatures = features }
+                lock.withLock {
+                    _serverFeatures = features
+                    _outputs = outputs
+                    _streamedOutput = output
+                }
                 startPinging()
             case let .ping(t):
                 send(.pong(t: t))
