@@ -82,3 +82,8 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --self-test-input DIR HOST    # posts keys, Shift+Esc, a click; snapshots to DIR
                                                      # (types "abc" then Backspaces: run it on a lock screen)
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). gliff-mac speaks the protocol of
+[gliff](https://github.com/omacom/gliff) but contains none of its code.
