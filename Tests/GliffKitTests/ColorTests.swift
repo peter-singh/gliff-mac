@@ -23,7 +23,7 @@ final class ChromaTests: XCTestCase {
     /// The Metal kernel must reproduce the CPU reference: recombine, then
     /// BT.709 limited range to RGB, within one step of rounding.
     func testMetalRecombineMatchesCPU() throws {
-        let converter = try XCTUnwrap(Converter())
+        guard let converter = Converter() else { throw XCTSkip("no Metal device (e.g. a CI virtual machine)") }
         // Odd multiples of 16 catch row-stride and thread-grid edge mistakes.
         for (w, h) in [(64, 36), (1922 / 2 * 2, 18), (250, 142)] {
             let src = random444(w, h, seed: UInt64(w * h))
