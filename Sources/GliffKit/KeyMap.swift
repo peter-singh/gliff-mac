@@ -63,6 +63,15 @@ public enum KeyMap {
         return keyCode == 0x35 && modifierFlags & shift != 0 && modifierFlags & (control | option | command) == 0
     }
 
+    /// macOS's full-screen shortcut, Control-Command-F: the Mac keeps it
+    /// even while the remote has the keyboard. Shift and Option make it
+    /// another shortcut, which goes to the remote.
+    public static func isFullScreenHotkey(keyCode: UInt16, modifierFlags: UInt) -> Bool {
+        let shift: UInt = 1 << 17, control: UInt = 1 << 18, option: UInt = 1 << 19, command: UInt = 1 << 20
+        return keyCode == 0x03 && modifierFlags & (control | command) == control | command
+            && modifierFlags & (shift | option) == 0
+    }
+
     /// evdev codes for typing plain text in tests: letters, digits, space,
     /// plus "\u{8}" for Backspace and "\u{1b}" for Escape.
     public static func evdev(forCharacter ch: Character) -> UInt32? {

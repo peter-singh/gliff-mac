@@ -38,6 +38,12 @@ the Mac (the title says so); click the picture to capture it again. While it
 is released, the app's own shortcuts work: Command-Q quits, Command-, opens
 Settings and Command-R reconnects.
 
+Full screen: the green button, **View → Enter Full Screen** or
+Control-Command-F, which stays with the Mac even while the remote has the
+keyboard. The picture keeps its shape, with black bars if the screen's
+differs; a private screen resizes to fill it (with a gliff-server newer
+than 0.4.3, as above).
+
 **Connection** menu: **Reconnect** drops the stream and connects afresh,
 **Disconnect** ends it and leaves the window open, and **Switch Host…**
 connects to another machine with the same settings (and remembers it).
@@ -89,6 +95,7 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --self-test-input DIR HOST    # posts keys, Shift+Esc, a click; snapshots to DIR
                                                      # (types "abc" then Backspaces: run it on a lock screen)
 .build/debug/gliff-mac --self-test-menu HOST         # Disconnect, Reconnect, Switch Host from the menu
+.build/debug/gliff-mac --self-test-full-screen DIR HOST  # Control-Command-F in and out; snapshot to DIR
 ```
 
 ## License
