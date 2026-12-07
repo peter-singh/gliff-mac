@@ -7,7 +7,16 @@ cd "$(dirname "$0")"
 swift build -c release
 app=build/gliff-mac.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+swift scripts/make-icon.swift "$app/Contents/Resources/AppIcon.icns"
+
+# The version is set in the code; the build number counts commits.
+version=$(sed -n 's/.*static let version = "\(.*\)".*/\1/p' Sources/GliffKit/AppInfo.swift)
+build=$(git rev-list --count HEAD 2>/dev/null || echo 0)
+commit=$(git rev-parse --short HEAD 2>/dev/null || true)
+if [ -n "$commit" ] && [ -n "$(git status --porcelain -- Sources Package.swift 2>/dev/null)" ]; then
+  commit="$commit, modified"
+fi
 cp .build/release/gliff-mac "$app/Contents/MacOS/gliff-mac-bin"
 
 # A launcher so the app can carry default arguments.
@@ -28,7 +37,11 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>local.gliff-mac</string>
   <key>CFBundleExecutable</key><string>gliff-mac</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$build</string>
+  <key>GliffCommit</key><string>$commit</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>NSHumanReadableCopyright</key><string>© 2026 peter-singh</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

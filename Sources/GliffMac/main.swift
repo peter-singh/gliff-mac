@@ -57,6 +57,7 @@ struct Args {
     var selfTestGestures = false
     var selfTestMenu = false
     var selfTestFullScreen: String?
+    var selfTestAbout: String?
     var noWake = false
     var stats = false
     var overlayPng: String?
@@ -88,6 +89,7 @@ struct Args {
             case "--self-test-gestures": a.selfTestGestures = true
             case "--self-test-menu": a.selfTestMenu = true
             case "--self-test-full-screen": a.selfTestFullScreen = value(arg)
+            case "--self-test-about": a.selfTestAbout = value(arg)
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -425,6 +427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             view.onFirstPicture = { [weak self] in self?.runGestureSelfTest() }
         }
 
+        if let dir = args.selfTestAbout {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.runAboutSelfTest(dir: dir) }
+        }
+
         if let dir = args.selfTestFullScreen {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runFullScreenSelfTest(dir: dir) }
@@ -594,6 +600,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { next() }
         }
         next()
+    }
+
+    // MARK: About
+
+    @objc func showAbout(_ sender: Any?) {
+        let (version, build) = AppInfo.versionLine(bundleInfo: Bundle.main.infoDictionary)
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        let text: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: centred]
+        let credits = NSMutableAttributedString(
+            string: "A native macOS viewer for gliff: a Hyprland desktop, streamed over ssh.\n\n", attributes: text)
+        var link = text
+        link[.link] = AppInfo.repository
+        credits.append(NSAttributedString(string: AppInfo.repository.host! + AppInfo.repository.path, attributes: link))
+        credits.append(NSAttributedString(string: "\nMIT License", attributes: text))
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "gliff-mac",
+            .applicationVersion: version,
+            .version: build,
+            .credits: credits,
+        ])
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Opens the About box, logs what it says and saves it as an image.
+    func runAboutSelfTest(dir: String) {
+        showAbout(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            guard let panel = NSApp.windows.first(where: { $0 !== self.window && $0 !== self.settingsWindow?.window && $0.isVisible }),
+                  let view = panel.contentView else {
+                log("about self-test: no About box")
+                NSApp.terminate(nil)
+                return
+            }
+            func texts(_ v: NSView) -> [String] {
+                var found: [String] = []
+                if let f = v as? NSTextField, !f.stringValue.isEmpty { found.append(f.stringValue) }
+                if let t = v as? NSTextView { found.append(t.string) }
+                return found + v.subviews.flatMap(texts)
+            }
+            log("about self-test: says \(texts(view).map { $0.replacingOccurrences(of: "\n", with: " / ") })")
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let path = "\(dir)/about.png"
+                let ok = (try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))) != nil
+                log("about self-test: \(ok ? "saved" : "could not save") \(path)")
+            }
+            NSApp.terminate(nil)
+        }
     }
 
     // MARK: Full-screen self-test
@@ -999,7 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // While the window has the keyboard, shortcuts go to the remote: these
         // work once it is released (Shift-Esc), or from the menu bar.
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About gliff-mac", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About gliff-mac", action: #selector(showAbout(_:)), keyEquivalent: "").target = self
         appMenu.addItem(.separator())
         let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         settingsItem.target = self
