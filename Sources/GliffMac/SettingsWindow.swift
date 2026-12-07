@@ -14,6 +14,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let keyboard = NSPopUpButton()
     let layout = NSTextField()
     let lock = NSButton(checkboxWithTitle: "Lock the remote on disconnect", target: nil, action: nil)
+    let systemKeys = NSButton(checkboxWithTitle: "Send ⌘Space, ⌘Tab to the remote", target: nil, action: nil)
     /// The checkbox's choice for mirroring; a private screen always locks.
     private var lockMirror = false
     private let problem = NSTextField(labelWithString: "")
@@ -52,7 +53,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         problem.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
 
         let note = NSTextField(wrappingLabelWithString:
-            "A private screen always locks the remote when it disconnects, as it is not covered by a lock screen otherwise. Saving reconnects the window.")
+            "A private screen always locks the remote when it disconnects, as it is not covered by a lock screen otherwise. "
+            + "Sending system shortcuts needs Accessibility permission; Shift+Esc gives the keyboard back to the Mac. "
+            + "⌘Q always quits gliff-mac. Saving reconnects the window if the connection changed.")
         note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         note.textColor = .secondaryLabelColor
         note.preferredMaxLayoutWidth = 380
@@ -69,6 +72,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             [label("Colour:"), quality],
             [label("Keyboard:"), keyboard],
             [NSGridCell.emptyContentView, layout],
+            [label("Shortcuts:"), systemKeys],
             [label("When done:"), lock],
         ])
         grid.column(at: 0).xPlacement = .trailing
@@ -125,6 +129,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case let .layout(l): keyboard.selectItem(at: KeyboardChoice.other.rawValue); layout.stringValue = l
         }
         lockMirror = s.lockOnDisconnect
+        systemKeys.state = s.sendSystemShortcuts ? .on : .off
         updateEnabled()
         validate()
     }
@@ -143,6 +148,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         case .other: s.keyboard = .layout(layout.stringValue.trimmingCharacters(in: .whitespaces))
         }
         s.lockOnDisconnect = lockMirror
+        s.sendSystemShortcuts = systemKeys.state == .on
         guard ConnectionSettings.isValidHost(s.host) else { return nil }
         if let o = s.output, o.contains(where: { $0.isWhitespace }) || o.hasPrefix("-") { return nil }
         if case .layout = s.keyboard, s.keyboard.xkb == nil { return nil }

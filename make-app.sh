@@ -17,15 +17,11 @@ commit=$(git rev-parse --short HEAD 2>/dev/null || true)
 if [ -n "$commit" ] && [ -n "$(git status --porcelain -- Sources Package.swift 2>/dev/null)" ]; then
   commit="$commit, modified"
 fi
-cp .build/release/gliff-mac "$app/Contents/MacOS/gliff-mac-bin"
+cp .build/release/gliff-mac "$app/Contents/MacOS/gliff-mac"
 
-# A launcher so the app can carry default arguments.
+# A default host is kept in Info.plist, so the app's executable is the
+# program itself: macOS gives permissions such as Accessibility to it.
 host=${1:-}
-cat > "$app/Contents/MacOS/gliff-mac" <<EOF
-#!/bin/sh
-exec "\$(dirname "\$0")/gliff-mac-bin" ${host:+--default-host "$host"} "\$@"
-EOF
-chmod +x "$app/Contents/MacOS/gliff-mac"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -40,6 +36,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build</string>
   <key>GliffCommit</key><string>$commit</string>
+  <key>GliffDefaultHost</key><string>$host</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSHumanReadableCopyright</key><string>© 2026 peter-singh</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -47,6 +44,19 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-codesign --force --sign - "$app/Contents/MacOS/gliff-mac-bin" >/dev/null 2>&1 || true
-codesign --force --sign - "$app" >/dev/null 2>&1 || true
-echo "built $app"
+# Sign with a development certificate when there is one, so that the
+# Accessibility permission (for sending system shortcuts) outlasts a rebuild:
+# macOS ties it to the signature, and an ad-hoc one changes with every build.
+# GLIFF_SIGN_IDENTITY names another certificate, or "-" for ad-hoc.
+identity=${GLIFF_SIGN_IDENTITY:-}
+if [ -z "$identity" ]; then
+  identity=$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*\([0-9A-F]\{40\}\) "Apple Development.*/\1/p' | head -1)
+fi
+[ -n "$identity" ] || identity=-
+if ! codesign --force --sign "$identity" "$app" >/dev/null 2>&1; then
+  identity=-
+  codesign --force --sign - "$app" >/dev/null 2>&1 || true
+fi
+if [ "$identity" = - ]; then signed="ad-hoc"; else signed="with $identity"; fi
+echo "built $app (signed $signed)"

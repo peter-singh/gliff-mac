@@ -15,6 +15,7 @@ final class SettingsTests: XCTestCase {
         s.output = "DP-1"
         s.lowBandwidth = true
         s.keyboard = .layout("de:nodeadkeys")
+        s.sendSystemShortcuts = true
         s.save(to: defaults)
         XCTAssertEqual(ConnectionSettings.load(from: defaults), s)
 
@@ -22,6 +23,20 @@ final class SettingsTests: XCTestCase {
         s.output = nil
         s.save(to: defaults)
         XCTAssertEqual(ConnectionSettings.load(from: defaults), s)
+    }
+
+    func testSystemShortcutsDoNotReconnect() {
+        var old = ConnectionSettings()
+        old.host = "box"
+        var new = old
+        new.sendSystemShortcuts = true
+        XCTAssertFalse(new.needsReconnect(from: old))
+        new.lockOnDisconnect = true
+        XCTAssertTrue(new.needsReconnect(from: old))
+
+        var o = SettingsOverrides()
+        o.sendSystemShortcuts = true
+        XCTAssertTrue(o.applied(to: old).sendSystemShortcuts)
     }
 
     func testEmptyPreferencesAndTheOldHostKey() {

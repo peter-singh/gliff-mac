@@ -22,7 +22,10 @@ swift build -c release && .build/release/gliff-mac omarchy
 
 The app's version is `AppInfo.version` in `Sources/GliffKit/AppInfo.swift`;
 make-app.sh adds the commit (shown in **gliff-mac → About**) and draws the
-icon with `scripts/make-icon.swift`.
+icon with `scripts/make-icon.swift`. It signs the app with your Apple
+Development certificate when you have one (else ad-hoc), so the Accessibility
+permission for system shortcuts survives rebuilds; `GLIFF_SIGN_IDENTITY`
+picks another certificate, or `-` for ad-hoc.
 
 **gliff-mac → Settings…** chooses the host, mirroring a screen or a private
 screen, which screen to mirror, full colour or low bandwidth, and the
@@ -45,14 +48,22 @@ Your macOS keyboard layout is detected and its xkb keymap is compiled on the
 server; `--us-keymap` skips that.
 
 Keys: Command is Super, Option is Alt. Every key goes to the remote while the
-window is focused, Command-Q included. **Shift+Esc** releases the keyboard to
+window is focused, except Command-Q, which quits gliff-mac, and
+Control-Command-F (full screen). **Shift+Esc** releases the keyboard to
 the Mac (the title says so); click the picture to capture it again. While it
-is released, the app's own shortcuts work: Command-Q quits, Command-, opens
-Settings and Command-R reconnects.
+is released, the app's own shortcuts work: Command-, opens Settings and
+Command-R reconnects.
+
+macOS keeps some shortcuts for itself (Command-Space for Spotlight,
+Command-Tab for the app switcher), so by default they never reach the remote.
+Tick **Settings → Shortcuts: Send ⌘Space, ⌘Tab to the remote** (or pass
+`--system-shortcuts`) to send them too, so Super+Space opens Omarchy's
+launcher. This needs **System Settings → Privacy & Security → Accessibility**
+for gliff-mac; macOS asks the first time. It applies only while the window is
+in front and has the keyboard: Shift+Esc gives Command-Tab back.
 
 Full screen: the green button, **View → Enter Full Screen** or
-Control-Command-F, which stays with the Mac even while the remote has the
-keyboard. The picture keeps its shape, with black bars if the screen's
+Control-Command-F. The picture keeps its shape, with black bars if the screen's
 differs; a private screen resizes to fill it (with a gliff-server newer
 than 0.4.3, as above).
 
@@ -114,6 +125,9 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --self-test-full-screen DIR HOST  # Control-Command-F in and out; snapshot to DIR
 .build/debug/gliff-mac --self-test-about DIR HOST    # opens About, logs its text, snapshot to DIR
 .build/debug/gliff-mac --self-test-screens HOST      # picks another screen, then the focused one
+# Command-Space, Esc, Command-Tab, Command-Q through macOS; needs the
+# installed app (it holds the Accessibility permission):
+open -W -n -a /Applications/gliff-mac.app --stderr log.txt --args --system-shortcuts --self-test-system-keys
 swift scripts/make-icon.swift AppIcon.icns icon.png  # the icon, plus a 1024 px preview
 ```
 
