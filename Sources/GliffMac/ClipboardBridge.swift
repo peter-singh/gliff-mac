@@ -23,6 +23,8 @@ final class ClipboardBridge: NSObject, NSPasteboardItemDataProvider {
     /// Start bridging to a newly connected session. The current Mac
     /// clipboard is offered at once, so a copy made before connecting pastes.
     func attach(_ engine: ClipboardEngine) {
+        // From one window's remote to another's: the old one stops here.
+        self.engine?.onRemoteOffer = nil
         self.engine = engine
         engine.onRemoteOffer = { [weak self] mimes in
             DispatchQueue.main.async { self?.promise(mimes) }
@@ -31,6 +33,14 @@ final class ClipboardBridge: NSObject, NSPasteboardItemDataProvider {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.poll() }
     }
+
+    /// Detach, if attached to `engine`: another window may have it now.
+    func detach(from engine: ClipboardEngine) {
+        if self.engine === engine { detach() }
+    }
+
+    /// The engine bridged now, for tests.
+    var attachedEngine: ClipboardEngine? { engine }
 
     func detach() {
         timer?.invalidate()

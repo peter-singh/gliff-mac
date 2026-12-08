@@ -62,9 +62,16 @@ struct Args {
     var selfTestAbout: String?
     var selfTestScreens = false
     var selfTestSystemKeys = false
+    var selfTestWindows = false
     var noWake = false
     var stats = false
     var overlayPng: String?
+
+    /// A test run, which opens one window only.
+    var isTest: Bool {
+        selfTestInput != nil || selfTestSettings != nil || !selfTestDrop.isEmpty || selfTestGestures || selfTestMenu
+            || selfTestFullScreen != nil || selfTestAbout != nil || selfTestScreens || selfTestSystemKeys || selfTestWindows || quitAfter != nil
+    }
 
     static func parse(_ argv: [String]) -> Args {
         var a = Args()
@@ -96,6 +103,7 @@ struct Args {
             case "--self-test-about": a.selfTestAbout = value(arg)
             case "--self-test-screens": a.selfTestScreens = true
             case "--self-test-system-keys": a.selfTestSystemKeys = true
+            case "--self-test-windows": a.selfTestWindows = true
             case "--headless": a.overrides.privateScreen = true
             case "--output": a.overrides.output = value(arg)
             case "--low-bandwidth": a.overrides.lowBandwidth = true
@@ -295,12 +303,16 @@ final class Probe: SessionDelegate {
 
 // MARK: App
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, NSMenuDelegate, SessionDelegate {
+/// One window, showing one host: its session, picture and connection
+/// state. `AppDelegate` holds what the windows share.
+final class SessionWindow: NSObject, NSWindowDelegate, NSMenuItemValidation, SessionDelegate {
+    unowned let app: AppDelegate
     var args: Args
+    /// This window's host, and its own screen choice if any.
+    var entry: OpenWindow
     var window: NSWindow!
     var view: RemoteView!
     var session: Session?
-    var keyMonitor: Any?
     var sizedToStream = false
     /// Whether the window came back at a size and place remembered for this
     /// host, which then wins over fitting it to the stream.
@@ -308,14 +320,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// That remembered frame, read before anything (such as a tiling window
     /// manager) moves the new window.
     var savedFrame: NSRect?
-    /// What this window connects to: saved settings, with command-line
-    /// options over them until settings are saved.
+    /// What this window connects with: the shared settings, for its host
+    /// and screen.
     var settings = ConnectionSettings()
     var headless: Bool { settings.privateScreen }
-    var settingsWindow: SettingsWindow?
     var connectGeneration = 0
     var resizeWork: DispatchWorkItem?
-    let clipboard = ClipboardBridge()
+    var clipboard: ClipboardBridge { app.clipboard }
     var keymapText = ""
     /// Whether any session has streamed: before that, a failure is a setup
     /// problem worth reporting; after it, a dropped link is retried.
@@ -334,56 +345,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     let overlay = StatusOverlay(frame: .zero)
     var statsMeter = StatsMeter()
     var statsTimer: Timer?
-    var statsItem: NSMenuItem?
     var streamSummary = ""
     /// Shown when chosen in the View menu (remembered) or for this run
     /// with --stats.
     lazy var gestures = GestureMapper { [weak self] command in self?.shell.run(command) }
-    var gesturesItem: NSMenuItem?
     /// Trackpad gestures drive Hyprland unless turned off in the View menu.
-    var gesturesOn: Bool {
-        get { !UserDefaults.standard.bool(forKey: "gesturesOff") }
-        set {
-            UserDefaults.standard.set(!newValue, forKey: "gesturesOff")
-            updateGestures()
-        }
-    }
-
     func updateGestures() {
-        gesturesItem?.state = gesturesOn ? .on : .off
-        view.gestures = gesturesOn ? gestures : nil
-        if !gesturesOn { gestures.resetZoom() }
+        view.gestures = app.gesturesOn ? gestures : nil
+        if !app.gesturesOn { gestures.resetZoom() }
     }
 
-    @objc func toggleGestures(_ sender: Any?) { gesturesOn.toggle() }
-
-    var showStats: Bool {
-        get { args.stats || UserDefaults.standard.bool(forKey: "showStats") }
-        set {
-            args.stats = false
-            UserDefaults.standard.set(newValue, forKey: "showStats")
-        }
+    init(app: AppDelegate, entry: OpenWindow, args: Args) {
+        self.app = app
+        self.entry = entry
+        self.args = args
     }
 
-    init(args: Args) { self.args = args }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        buildMenu()
-        var saved = ConnectionSettings.load(from: .standard)
-        // A host built into the app (make-app.sh HOST) is a default too.
-        let bundleHost = Bundle.main.object(forInfoDictionaryKey: "GliffDefaultHost") as? String
-        if saved.host.isEmpty, let host = args.defaultHost ?? bundleHost.flatMap({ $0.isEmpty ? nil : $0 }) { saved.host = host }
-        settings = args.overrides.applied(to: saved)
-        if settings.host.isEmpty {
-            NSApp.activate(ignoringOtherApps: true)
-            guard let host = askForHost() else { NSApp.terminate(nil); return }
-            settings.host = host
-        }
+    /// Make the window and start connecting; false if it cannot be shown.
+    func open() -> Bool {
+        settings = entry.settings(shared: app.shared)
         shell = RemoteShell(host: settings.host)
         guard let converter = Converter(), let view = RemoteView(converter: converter) else {
             alert("This Mac has no usable Metal device.")
-            NSApp.terminate(nil)
-            return
+            return false
         }
         self.view = view
         view.onReleaseChanged = { [weak self] in
@@ -400,6 +384,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         titleBase = "\(settings.host) — connecting…"
         window.title = titleBase
         window.collectionBehavior.insert(.fullScreenPrimary)
+        // One window per host; the app keeps it until it closes.
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
         window.contentView = view
         overlay.frame = view.bounds
         view.addSubview(overlay)
@@ -443,6 +430,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
+        if args.selfTestWindows {
+            app.args.selfTestWindows = false  // not for the second window
+            view.onFirstPicture = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.runWindowsSelfTest() }
+            }
+        }
+
         if args.selfTestScreens {
             view.onFirstPicture = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.runScreensSelfTest() }
@@ -483,16 +477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
-        // Every key goes to the remote while the window is key, including
-        // Command shortcuts, which AppKit would otherwise swallow (and whose
-        // key-up it never delivers to the view).
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
-            return self.routeKey(event) ? nil : event
-        }
-        updateSystemKeyTap()
-
         startConnecting()
+        return true
     }
 
     /// Where a key goes: a shortcut the Mac keeps, else the remote while it
@@ -528,56 +514,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    // MARK: System shortcuts
-
-    /// Takes keys before macOS does, while the setting is on.
-    var systemKeyTap: SystemKeyTap?
-    var askedForAccessibility = false
-    /// For the self-test: what the tap did with each key.
-    var tapLog: [String]?
-
-    /// Whether the tap takes keys now: only while this window has the
-    /// keyboard and the remote has it, so Shift+Esc gives Command-Tab back.
+    /// Whether the system-shortcut tap takes keys for this window now:
+    /// only while it has the keyboard and so does the remote, so Shift+Esc
+    /// gives Command-Tab back.
     var takesSystemKeys: Bool {
         NSApp.isActive && window.isKeyWindow && !view.released && view.session != nil
-    }
-
-    /// Start or stop the tap to match the setting. Without permission,
-    /// asks for it once and tries again when the app is next activated.
-    func updateSystemKeyTap() {
-        guard settings.sendSystemShortcuts else {
-            if systemKeyTap != nil { log("system shortcuts stay on the Mac") }
-            systemKeyTap?.stop()
-            systemKeyTap = nil
-            return
-        }
-        guard systemKeyTap == nil else { return }
-        systemKeyTap = SystemKeyTap(isActive: { [weak self] in self?.takesSystemKeys ?? false }) { [weak self] event in
-            guard let self else { return false }
-            let used = self.routeKey(event)
-            self.tapLog?.append("\(event.type == .flagsChanged ? "flags" : event.type == .keyDown ? "down" : "up") \(event.keyCode)\(used ? "" : " passed")")
-            return used
-        }
-        if systemKeyTap != nil {
-            log("system shortcuts (Command-Space, Command-Tab) go to the remote")
-        } else if !askedForAccessibility {
-            askedForAccessibility = true
-            log("system shortcuts need Accessibility permission: System Settings ▸ Privacy & Security ▸ Accessibility")
-            SystemKeyTap.requestPermission()
-        }
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        if window != nil { updateSystemKeyTap() }
     }
 
     /// Remembered per host, and separately for a private screen, whose
     /// window size is the remote's size.
     func restoreFrame() {
-        let frameName = "gliff-mac \(settings.host)" + (headless ? " private" : "")
         // Stop saving under the old name first, or loading the new frame
         // would be saved as the old one.
         window.setFrameAutosaveName("")
+        // A second window on the same host has a place of its own.
+        let base = "gliff-mac \(settings.host)" + (headless ? " private" : "")
+        let taken = Set(app.windows.filter { $0 !== self }.compactMap { $0.window?.frameAutosaveName })
+        let frameName = ([base] + (2...20).map { "\(base) #\($0)" }).first { !taken.contains($0) } ?? base
         restoredFrame = window.setFrameUsingName(frameName)
         savedFrame = restoredFrame ? window.frame : nil
         window.setFrameAutosaveName(frameName)
@@ -610,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         view.session = s
         do { try s.start() } catch {
             alert("\(error)")
-            NSApp.terminate(nil)
+            window.close()
         }
     }
 
@@ -645,26 +598,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         var steps: [(String, () -> Void)] = [
             ("open settings", {
-                self.showSettings(nil)
+                self.app.showSettings(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    let ok = (try? self.settingsWindow?.pngSnapshot()?.write(to: URL(fileURLWithPath: "\(dir)/settings.png"))) != nil
+                    let ok = (try? self.app.settingsWindow?.pngSnapshot()?.write(to: URL(fileURLWithPath: "\(dir)/settings.png"))) != nil
                     log("settings self-test: \(ok ? "saved" : "could not save") \(dir)/settings.png")
                 }
             }),
             ("choose low bandwidth and save", {
-                guard let w = self.settingsWindow else { return }
+                guard let w = self.app.settingsWindow else { return }
                 w.quality.selectItem(at: SettingsWindow.QualityChoice.low.rawValue)
                 w.save(nil)
             }),
             ("check", { report("after low bandwidth") }),
             ("choose a private screen and save", {
-                guard let w = self.settingsWindow else { return }
-                self.showSettings(nil)
+                guard let w = self.app.settingsWindow else { return }
+                self.app.showSettings(nil)
                 w.screen.selectItem(at: SettingsWindow.ScreenChoice.privateScreen.rawValue)
                 w.save(nil)
             }),
             ("check", { report("after private screen") }),
-            ("restore the original settings", { self.apply(original) }),
+            ("restore the original settings", { self.app.apply(original) }),
             ("check", { report("restored") }),
             ("done", { NSApp.terminate(nil) }),
         ]
@@ -683,7 +636,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// The remote's screens, fetched over ssh after each connection; nil
     /// until then.
     var screens: [RemoteScreen]?
-    var screenMenu: NSMenu?
 
     /// Refresh `screens` in the background.
     func fetchScreens() {
@@ -698,8 +650,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === screenMenu else { return }
+    /// The Screen menu, for this window.
+    func fillScreenMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         let items = ScreenMenu.items(screens: screens, settings: settings)
         for entry in items {
@@ -719,14 +671,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func chooseScreen(_ sender: NSMenuItem) {
         let items = ScreenMenu.items(screens: screens, settings: settings)
-        guard let entry = items.first(where: { $0.title == sender.representedObject as? String }) else { return }
-        log("screen chosen: \(entry.title)")
-        apply(entry.choice.applied(to: settings))
+        guard let item = items.first(where: { $0.title == sender.representedObject as? String }) else { return }
+        log("screen chosen: \(item.title)")
+        entry.screen = item.choice
+        app.saveOpenWindows()
+        update(to: entry.settings(shared: app.shared))
     }
 
     /// Picks each screen from the Screen menu as a user would and logs
     /// what streams: another screen by name, then the focused one; then
     /// puts the settings back.
+    // MARK: Windows self-test
+
+    /// Opens a second window on the same host, checks both stream and that
+    /// the clipboard follows the window in front, closes it again, and
+    /// checks what would be reopened.
+    func runWindowsSelfTest() {
+        func report(_ what: String) {
+            let states = app.windows.enumerated().map { i, w in
+                "#\(i + 1) \(w.entry.host) key=\(w.window.isKeyWindow) stream=\(w.session?.config.map { "\($0.width)x\($0.height)" } ?? "none")"
+                    + " clipboard=\(w.session.map { self.app.clipboard.attachedEngine === $0.clipboard } ?? false)"
+            }
+            let saved = OpenWindows.load(from: .standard).map { $0.host + ($0.screen.map { " \($0)" } ?? "") }
+            log("windows self-test: \(what): \(states.joined(separator: "; ")) | saved: \(saved)")
+        }
+        var second: SessionWindow?
+        var steps: [(() -> Void, Double)] = [
+            ({ NSApp.activate(ignoringOtherApps: true); report("start") }, 1),
+            ({ report("app in front") }, 0),
+            ({ second = self.app.open(OpenWindow(host: self.entry.host, screen: .focused)) }, 8),
+            ({ report("with a second window") }, 0),
+            ({ NSApp.activate(ignoringOtherApps: true); self.window.makeKeyAndOrderFront(nil) }, 1),
+            ({ report("first window in front") }, 0),
+            ({ second?.window.performClose(nil) }, 2),
+            ({ report("second window closed") }, 0),
+            ({ NSApp.terminate(nil) }, 0),
+        ]
+        steps.reverse()
+        func next() {
+            guard let (step, wait) = steps.popLast() else { return }
+            step()
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(wait, 0.2)) { next() }
+        }
+        next()
+    }
+
     // MARK: System shortcuts self-test
 
     /// Presses Command-Space and Command-Tab as the keyboard would, through
@@ -734,9 +723,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// and Spotlight stays shut. Escape then closes whatever Super+Space
     /// opened on the remote, and Command-Q should quit.
     func runSystemKeysSelfTest() {
-        log("system-keys self-test: allowed=\(SystemKeyTap.isAllowed) tap=\(systemKeyTap != nil) active=\(takesSystemKeys)")
-        guard systemKeyTap != nil else { NSApp.terminate(nil); return }
-        tapLog = []
+        log("system-keys self-test: allowed=\(SystemKeyTap.isAllowed) tap=\(app.systemKeyTap != nil) active=\(takesSystemKeys)")
+        guard app.systemKeyTap != nil else { NSApp.terminate(nil); return }
+        app.tapLog = []
         func spotlightWindows() -> Int {
             let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
             return list.filter { ($0[kCGWindowOwnerName as String] as? String) == "Spotlight" }.count
@@ -749,7 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             events.append(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)!)
             events.append(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)!)
             if command { events.append(CGEvent(keyboardEventSource: source, virtualKey: cmd, keyDown: false)!) }
-            tapLog?.append("|press \(key)|")
+            app.tapLog?.append("|press \(key)|")
             for (i, e) in events.enumerated() {
                 e.flags = command && i < events.count - 1 ? .maskCommand : []
                 e.post(tap: .cghidEventTap)
@@ -762,8 +751,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         func report(_ what: String) {
             let front = NSWorkspace.shared.frontmostApplication
             log("system-keys self-test: after \(what): front=\(front == me ? "gliff-mac" : front?.localizedName ?? "none") "
-                + "spotlightWindows=\(spotlightWindows()) (before \(spotlightBefore)) tap=[\(tapLog!.joined(separator: ", "))]")
-            tapLog = []
+                + "spotlightWindows=\(spotlightWindows()) (before \(spotlightBefore)) tap=[\(app.tapLog!.joined(separator: ", "))]")
+            app.tapLog = []
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { press(0x31) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
@@ -786,10 +775,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func runScreensSelfTest() {
-        let original = settings
-        guard let menu = screenMenu else { return }
+        let originalScreen = entry.screen
+        guard let menu = app.screenMenu else { return }
         func open() -> [NSMenuItem] {
-            menuNeedsUpdate(menu)
+            fillScreenMenu(menu)
             return menu.items.filter { $0.action != nil }
         }
         func choose(_ item: NSMenuItem?) {
@@ -807,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             ({ report("after choosing another screen") }, 0),
             ({ choose(open().first { $0.title.hasPrefix("Focused Screen") }) }, 6),
             ({ report("after choosing the focused screen") }, 0),
-            ({ self.apply(original); NSApp.terminate(nil) }, 0),
+            ({ self.entry.screen = originalScreen; self.app.saveOpenWindows(); NSApp.terminate(nil) }, 0),
         ]
         steps.reverse()
         func next() {
@@ -820,32 +809,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: About
 
-    @objc func showAbout(_ sender: Any?) {
-        let (version, build) = AppInfo.versionLine(bundleInfo: Bundle.main.infoDictionary)
-        let centred = NSMutableParagraphStyle()
-        centred.alignment = .center
-        let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        let text: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor, .paragraphStyle: centred]
-        let credits = NSMutableAttributedString(
-            string: "A native macOS viewer for gliff: a Hyprland desktop, streamed over ssh.\n\n", attributes: text)
-        var link = text
-        link[.link] = AppInfo.repository
-        credits.append(NSAttributedString(string: AppInfo.repository.host! + AppInfo.repository.path, attributes: link))
-        credits.append(NSAttributedString(string: "\nMIT License", attributes: text))
-        NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "gliff-mac",
-            .applicationVersion: version,
-            .version: build,
-            .credits: credits,
-        ])
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
     /// Opens the About box, logs what it says and saves it as an image.
     func runAboutSelfTest(dir: String) {
-        showAbout(nil)
+        app.showAbout(nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            guard let panel = NSApp.windows.first(where: { $0 !== self.window && $0 !== self.settingsWindow?.window && $0.isVisible }),
+            guard let panel = NSApp.windows.first(where: { $0 !== self.window && $0 !== self.app.settingsWindow?.window && $0.isVisible }),
                   let view = panel.contentView else {
                 log("about self-test: no About box")
                 NSApp.terminate(nil)
@@ -1112,18 +1080,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Settings
 
-    @objc func showSettings(_ sender: Any?) {
-        let w = settingsWindow ?? SettingsWindow { [weak self] new in self?.apply(new) }
-        settingsWindow = w
-        w.show(settings)
-    }
-
-    /// Save new settings and, if they change the connection, reconnect with
-    /// them. Command-line options stop applying once settings are saved.
-    func apply(_ new: ConnectionSettings) {
-        new.save(to: .standard)
-        args.overrides = SettingsOverrides()
-        defer { updateSystemKeyTap() }
+    /// Take new settings, reconnecting if the connection changed.
+    func update(to new: ConnectionSettings) {
         guard new.needsReconnect(from: settings) else { settings = new; return }
         log("settings changed; reconnecting to \(new.host)")
         restart(with: new)
@@ -1159,7 +1117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         session = nil
         view.session = nil
         attached = nil
-        clipboard.detach()
+        if let old { clipboard.detach(from: old.clipboard) }
         view.releaseAll()
         old?.stop()
     }
@@ -1185,16 +1143,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func switchHost(_ sender: Any?) {
-        guard let host = askForHost(current: settings.host, cancelTitle: "Cancel") else { return }
+        guard let host = app.askForHost(current: settings.host, cancelTitle: "Cancel") else { return }
         switchHost(to: host)
     }
 
     /// Connect to `host` with the other settings unchanged.
     func switchHost(to host: String) {
-        var new = settings
-        new.host = host
+        entry.host = host
+        app.noteHost(host)
         log("switching to \(host)")
-        restart(with: new)
+        restart(with: entry.settings(shared: app.shared))
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
@@ -1206,18 +1164,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: Statistics
 
-    @objc func toggleStats(_ sender: Any?) {
-        showStats.toggle()
-        updateStatsTimer()
-    }
-
     func updateStatsTimer() {
-        statsItem?.state = showStats ? .on : .off
         statsTimer?.invalidate()
         statsTimer = nil
         statsMeter.reset()
         overlay.statsText = nil
-        guard showStats else { return }
+        guard app.showStats else { return }
         overlay.statsText = streamSummary.isEmpty ? "waiting for the stream…" : streamSummary
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshStats() }
     }
@@ -1244,76 +1196,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         session?.send(.locks(caps: NSEvent.modifierFlags.contains(.capsLock), num: true))
     }
 
-    /// Ask which machine to show, offering `current` (by default the last
-    /// one). The answer is saved as the host to use from now on.
-    func askForHost(current: String? = nil, cancelTitle: String = "Quit") -> String? {
-        let a = NSAlert()
-        a.messageText = "Connect to a Hyprland machine"
-        a.informativeText = "An ssh host or alias (such as user@host) that has gliff-server installed."
-        a.addButton(withTitle: "Connect")
-        a.addButton(withTitle: cancelTitle)
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.stringValue = current ?? ConnectionSettings.load(from: .standard).host
-        field.placeholderString = "user@host"
-        a.accessoryView = field
-        a.window.initialFirstResponder = field
-        guard a.runModal() == .alertFirstButtonReturn else { return nil }
-        let host = field.stringValue.trimmingCharacters(in: .whitespaces)
-        guard ConnectionSettings.isValidHost(host) else { return nil }
-        var saved = ConnectionSettings.load(from: .standard)
-        saved.host = host
-        saved.save(to: .standard)
-        return host
-    }
-
-    func buildMenu() {
-        let menu = NSMenu()
-        let appItem = NSMenuItem()
-        menu.addItem(appItem)
-        // While the window has the keyboard, shortcuts go to the remote: these
-        // work once it is released (Shift-Esc), or from the menu bar.
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About gliff-mac", action: #selector(showAbout(_:)), keyEquivalent: "").target = self
-        appMenu.addItem(.separator())
-        let settingsItem = appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
-        settingsItem.target = self
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide gliff-mac", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit gliff-mac", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appItem.submenu = appMenu
-        let connectionItem = NSMenuItem()
-        menu.addItem(connectionItem)
-        let connectionMenu = NSMenu(title: "Connection")
-        for (title, action, key) in [("Reconnect", #selector(reconnect(_:)), "r"),
-                                     ("Disconnect", #selector(disconnect(_:)), ""),
-                                     ("Switch Host…", #selector(switchHost(_:)), "")] {
-            connectionMenu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
-        }
-        connectionMenu.addItem(.separator())
-        let screenItem = connectionMenu.addItem(withTitle: "Screen", action: nil, keyEquivalent: "")
-        let screenMenu = NSMenu(title: "Screen")
-        screenMenu.delegate = self
-        screenItem.submenu = screenMenu
-        self.screenMenu = screenMenu
-        connectionItem.submenu = connectionMenu
-        let viewItem = NSMenuItem()
-        menu.addItem(viewItem)
-        let viewMenu = NSMenu(title: "View")
-        // NSWindow retitles this "Exit Full Screen" while in full screen.
-        let fullScreen = viewMenu.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
-        fullScreen.keyEquivalentModifierMask = [.control, .command]
-        viewMenu.addItem(.separator())
-        let stats = viewMenu.addItem(withTitle: "Show Statistics", action: #selector(toggleStats(_:)), keyEquivalent: "")
-        stats.target = self
-        statsItem = stats
-        let gestureItem = viewMenu.addItem(withTitle: "Trackpad Gestures", action: #selector(toggleGestures(_:)), keyEquivalent: "")
-        gestureItem.target = self
-        gesturesItem = gestureItem
-        viewItem.submenu = viewMenu
-        NSApp.mainMenu = menu
-    }
-
     func alert(_ text: String) {
         let a = NSAlert()
         a.messageText = "gliff-mac"
@@ -1332,8 +1214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.everStreamed = true
                 self.reconnectAttempt = 0
                 self.fetchScreens()
-                self.clipboard.attach(session.clipboard)
-                if self.window.isKeyWindow { self.sendLocks() }
+                if self.window.isKeyWindow {
+                    self.clipboard.attach(session.clipboard)
+                    self.sendLocks()
+                }
                 log("connected: \(config.width)x\(config.height) \(config.chroma), lock sync: \(session.supportsLocks)"
                     + (self.settings.locksRemoteWhenDone ? "; the remote locks when this session ends" : ""))
             }
@@ -1366,7 +1250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.main.async {
             guard session === self.session, !self.quitting else { return }
             self.attached = nil
-            self.clipboard.detach()
+            self.clipboard.detach(from: session.clipboard)
             self.view.releaseAll()
             if self.everConnected, shouldReconnect(after: error) {
                 self.scheduleReconnect(after: error)
@@ -1380,7 +1264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.alert(self.everConnected ? "The session ended: \(error)"
                     : "Could not connect to \(self.settings.host): \(error)\n\nCheck that ssh \(self.settings.host) works and that gliff-server is installed there.")
             }
-            if self.everStreamed {
+            // A window that never showed anything quits the app, unless
+            // other windows are open: then it stays, disconnected.
+            if self.everStreamed || self.app.windows.count > 1 {
                 self.disconnect(nil)
             } else {
                 NSApp.terminate(nil)
@@ -1405,6 +1291,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             window.setContentSize(WindowFit.initialContentSize(stream: stream, backingScale: screen.backingScaleFactor, room: room))
             window.center()
+            // Not right on top of another window.
+            let others = app.windows.compactMap { $0 === self ? nil : $0.window }
+            while others.contains(where: { $0.frame.origin == window.frame.origin }) {
+                let p = window.cascadeTopLeft(from: NSPoint(x: window.frame.minX, y: window.frame.maxY))
+                window.setFrameTopLeftPoint(p)
+                if p.x == window.frame.minX, p.y == window.frame.maxY { break }
+            }
         }
         window.contentAspectRatio = stream
         log("window: \(restoredFrame ? "kept" : "fitted") at \(describe(window.frame))")
@@ -1435,21 +1328,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func windowDidResignKey(_ notification: Notification) { view.releaseAll() }
 
+    /// The Mac's clipboard follows the window in front.
     func windowDidBecomeKey(_ notification: Notification) {
-        if attached != nil { sendLocks() }
+        if let attached {
+            sendLocks()
+            clipboard.attach(attached.clipboard)
+        }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func windowWillClose(_ notification: Notification) {
+        shutdown()
+        app.closed(self)
+    }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        if tapLog != nil { log("system-keys self-test: quitting") }
-        systemKeyTap?.stop()
+    /// End the session for good, as the window closes or the app quits.
+    func shutdown() {
+        guard !quitting, view != nil else { return }
         quitting = true
-        clipboard.detach()
+        statsTimer?.invalidate()
+        endSession()
         gestures.resetZoom()
         shell.close()
-        view?.releaseAll()
-        session?.stop()
     }
 }
 
