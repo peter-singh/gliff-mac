@@ -27,9 +27,10 @@ Development certificate when you have one (else ad-hoc), so the Accessibility
 permission for system shortcuts survives rebuilds; `GLIFF_SIGN_IDENTITY`
 picks another certificate, or `-` for ad-hoc.
 
-**gliff-mac → Settings…** chooses the host, mirroring a screen or a private
-screen, which screen to mirror, full colour or low bandwidth, and the
-keyboard layout; saving reconnects. Command-line options override Settings
+**gliff-mac → Settings…** chooses the host of the window in front, and for
+every window: mirroring a screen or a private screen, which screen to mirror,
+full colour or low bandwidth, and the keyboard layout; saving reconnects the
+windows it changes. Command-line options override Settings
 for one run: `--headless` (a private screen sized to the window, at Retina
 resolution), `--output NAME`, `--low-bandwidth`, `--layout gb[:variant]`.
 (Private screens follow the window's size with gliff-server newer than
@@ -67,15 +68,24 @@ Control-Command-F. The picture keeps its shape, with black bars if the screen's
 differs; a private screen resizes to fill it (with a gliff-server newer
 than 0.4.3, as above).
 
+Several machines: **Connection → New Window…** (Command-N) or **Open Host**
+opens another host in a window of its own. Both offer the hosts used lately
+and the aliases in `~/.ssh/config`. Each window has its own session; the
+Mac's clipboard goes to the remote of the window in front. The windows open
+when you quit are reopened at the next launch (a host on the command line
+opens just that one), each at its own remembered place. Command-N, like the
+other app shortcuts, works once the keyboard is released or from the menu bar.
+
 **Connection** menu: **Reconnect** drops the stream and connects afresh,
 **Disconnect** ends it and leaves the window open, and **Switch Host…**
 connects to another machine with the same settings (and remembers it).
-Once something has streamed, a failed connection leaves the window
-disconnected instead of quitting. **Connection → Screen** lists the
+Once something has streamed, or while other windows are open, a failed
+connection leaves the window disconnected instead of quitting. **Connection → Screen** lists the
 remote's screens (asked of Hyprland over ssh after connecting, since
 gliff-server 0.4.3 names only the one it streams): pick one to mirror it,
 **Focused Screen** to follow focus, or **Private Screen**. The choice is
-saved, as in Settings, and reconnects.
+that window's own (Settings has the default for new windows), is
+remembered with it, and reconnects.
 
 Clipboard: text and images copy both ways, as in gliff. Nothing is sent
 until something is pasted; screenshots (TIFF) go over as PNG. File copies
@@ -122,6 +132,7 @@ swift test   # protocol bytes vs gliff's own test vectors, framing, CBOR,
 .build/debug/gliff-mac --self-test-input DIR HOST    # posts keys, Shift+Esc, a click; snapshots to DIR
                                                      # (types "abc" then Backspaces: run it on a lock screen)
 .build/debug/gliff-mac --self-test-menu HOST         # Disconnect, Reconnect, Switch Host from the menu
+.build/debug/gliff-mac --self-test-windows HOST      # a second window: clipboard follows focus, then closes
 .build/debug/gliff-mac --self-test-full-screen DIR HOST  # Control-Command-F in and out; snapshot to DIR
 .build/debug/gliff-mac --self-test-about DIR HOST    # opens About, logs its text, snapshot to DIR
 .build/debug/gliff-mac --self-test-screens HOST      # picks another screen, then the focused one

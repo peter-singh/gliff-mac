@@ -56,7 +56,7 @@ public enum RemoteScreens {
 
 /// What the Screen menu offers: the focused screen, each screen by name,
 /// or a private screen.
-public enum ScreenChoice: Equatable {
+public enum ScreenChoice: Equatable, Codable {
     case focused
     case named(String)
     case privateScreen
